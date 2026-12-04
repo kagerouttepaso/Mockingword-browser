@@ -18,6 +18,8 @@ import { adapterLabel, chosenAdapter, distinctAdapters, isEngineCrash, parseGpuR
 import { createSlots } from '../extension/shared/slots.js';
 import { copyModel, createNativeEngine, frameFits, parseHello } from '../extension/core/native.js';
 import { openNativeConnection } from '../extension/background/native-connection.js';
+import { checkNativeUpdate } from '../extension/background/native-updates.js';
+import { HELPER_RELEASES } from '../extension/shared/native-settings.js';
 import { MODEL_CHUNK_SIZE, MODELS } from '../extension/shared/models.js';
 import { modelFiles } from '../extension/offscreen/model-files.js';
 import { requestTranslation } from '../extension/shared/translation-request.js';
@@ -609,6 +611,30 @@ test('Native Messaging はエスケープ後の UTF-8 本文が 1,000,000 バイ
   await assert.rejects(connection.request(frame.type, frame.data), { code: 'frame_limit' });
   assert.deepEqual(sent, []);
   connection.close();
+});
+
+test('ヘルパーの更新確認は最新10リリースの安定版から win フィードをすべて調べる', async (t) => {
+  const oldChrome = globalThis.chrome;
+  t.after(() => { globalThis.chrome = oldChrome; });
+  globalThis.chrome = { storage: { local: { get: async () => ({}), set: async () => {} } } };
+  const calls = [];
+  const feed = (tag, name = 'releases.win.json') => ({ name, browser_download_url: HELPER_RELEASES + '/download/' + tag + '/' + name });
+  const recent = feed('v1'), earlier = feed('v2', 'Releases.Win.json');
+  const asset = (version, extra = {}) => ({ PackageId: 'MockingwordHelper', Type: 'Full', Version: version, ...extra });
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(url);
+    if (url === recent.browser_download_url) return { ok: true, json: async () => ({ Assets: [asset('1.0.0'), asset('9.0.0', { PackageId: 'Other' })] }) };
+    if (url === earlier.browser_download_url) return { ok: true, json: async () => ({ Assets: [asset('2.0.0'), asset('3.0.0-beta'), asset('4.0.0', { Type: 'Delta' })] }) };
+    assert.match(url, /\?per_page=10&page=1$/);
+    return { ok: true, json: async () => [
+      { assets: [earlier], published_at: '2026-12-01' },
+      { assets: [feed('preview')], prerelease: true, published_at: '2026-12-04' },
+      { assets: [recent, feed('v1', 'releases.stable.json')], published_at: '2026-12-03' },
+      { assets: [feed('other', 'releases.win-x64.json')], published_at: '2026-12-02' },
+    ] };
+  });
+  assert.equal((await checkNativeUpdate(true)).version, '2.0.0');
+  assert.deepEqual(calls.slice(1), [recent.browser_download_url, earlier.browser_download_url]);
 });
 
 test('Native Messaging v1 は旧 hello の基本機能を使い、必要な任意機能がなければ生成を送らない', async () => {

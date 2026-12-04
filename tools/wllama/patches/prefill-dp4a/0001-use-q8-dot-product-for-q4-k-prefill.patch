@@ -1,0 +1,182 @@
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+index d39d7c9..88ed6b3 100644
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2498,6 +2498,17 @@ class ggml_webgpu_shader_lib {
+             }
+         }
+ 
++        // 型とデバイスの固定条件だけで選び、同じ cache key に複数のパイプラインを作らない。
++        if (!key.use_subgroup_matrix && !key.src_overlap && context.supports_dot_product &&
++            key.src0_type == GGML_TYPE_Q4_K && key.src1_type == GGML_TYPE_F32) {
++            tile_m = 4u;
++            tile_n = 4u;
++            tile_k = 64u;
++            defines.push_back("PREFILL_Q4_K_DP4A");
++            defines.push_back("Q4_K_SCALE_MIN");
++            variant = "mul_mat_reg_tile_q4_k_dp4a";
++        }
++
+         // Tiles
+         defines.push_back("TILE_M=" + std::to_string(tile_m) + "u");
+         defines.push_back("TILE_N=" + std::to_string(tile_n) + "u");
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
+index 0e17fae..bdf52ff 100644
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
+@@ -7,7 +7,14 @@ enable f16;
+ #define SRC1 merged_src
+ #endif
+ #include "common_decls.tmpl"
++#ifdef PREFILL_Q4_K_DP4A
++#define SRC0_TYPE u32
++#define SRC1_TYPE f32
++#define DST_TYPE f32
++#define VEC_SIZE 1
++#else
+ #include "mul_mat_decls.tmpl"
++#endif
+ 
+ #ifdef VEC
+ fn store_val(acc: array<array<f32, TILE_N>, TILE_M>, tn: u32, tm: u32) -> vec4<f32> {
+@@ -60,10 +67,116 @@ fn get_local_m(thread_id: u32) -> u32 {
+ }
+ 
+ const TOTAL_WORKGROUP_SIZE = WORKGROUP_SIZE_M * WORKGROUP_SIZE_N;
++#ifdef PREFILL_Q4_K_DP4A
++// GGML の Q4_K は 256 要素につき 32 要素単位の scale/min を持つ。
++const Q4_K_BLOCK_SIZE = 256u;
++const Q4_K_BLOCK_BYTES = 144u;
++const Q8_GROUP_SIZE = 32u;
++const Q8_GROUPS = TILE_K / Q8_GROUP_SIZE;
++const PACKED_WORDS = Q8_GROUP_SIZE / 4u;
++const TILE_ROWS = WORKGROUP_SIZE_M * TILE_M;
++const TILE_COLS = WORKGROUP_SIZE_N * TILE_N;
++
++// K 方向を外側に置き、同時に読む出力行・列を共有メモリー上で近づける。
++var<workgroup> weights: array<array<u32, TILE_ROWS>, Q8_GROUPS * PACKED_WORDS>;
++var<workgroup> activations: array<array<u32, TILE_COLS>, Q8_GROUPS * PACKED_WORDS>;
++var<workgroup> weight_scale_bias: array<array<vec2<f32>, TILE_ROWS>, Q8_GROUPS>;
++var<workgroup> activation_scale_sum: array<array<vec2<f32>, TILE_COLS>, Q8_GROUPS>;
++
++fn center_nibbles(word: u32) -> u32 {
++    // 各バイトに仮の上位ビットを立て、隣のバイトを借りずに 8 を引く。
++    return ((word | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
++}
++
++fn stage_q4_k(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u32) {
++    for (var row = thread_id; row < TILE_ROWS; row += TOTAL_WORKGROUP_SIZE) {
++        let global_m = offset_m + row;
++        if (global_m >= params.m) {
++            continue;
++        }
++        let block = batch_offset + global_m * params.stride_01 + k_outer / Q4_K_BLOCK_SIZE;
++        let base = block * Q4_K_BLOCK_BYTES;
++        let dm = unpack2x16float(load_u32_at_src0_aligned(base));
++        let scales = array<u32, 3>(load_u32_at_src0_aligned(base + 4u),
++                                  load_u32_at_src0_aligned(base + 8u),
++                                  load_u32_at_src0_aligned(base + 12u));
++        let group_in_block = (k_outer % Q4_K_BLOCK_SIZE) / Q8_GROUP_SIZE;
++        for (var group = 0u; group < Q8_GROUPS; group++) {
++            let dm_group = dm * get_scale_min(group_in_block + group, scales);
++            weight_scale_bias[group][row] = vec2(dm_group.x, 8.0 * dm_group.x - dm_group.y);
++        }
++        // TILE_K = 64。1 語に連続する 2 グループの下位・上位ニブルが入る。
++        let qs_base = base + 16u + (k_outer % Q4_K_BLOCK_SIZE) / 2u;
++        for (var word = 0u; word < PACKED_WORDS; word++) {
++            let qs = load_u32_at_src0_aligned(qs_base + 4u * word);
++            weights[word][row] = center_nibbles(qs & 0x0f0f0f0fu);
++            weights[PACKED_WORDS + word][row] = center_nibbles((qs >> 4u) & 0x0f0f0f0fu);
++        }
++    }
++}
++
++fn stage_q8(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u32) {
++    for (var task = thread_id; task < TILE_COLS * Q8_GROUPS; task += TOTAL_WORKGROUP_SIZE) {
++        let col = task % TILE_COLS;
++        let group = task / TILE_COLS;
++        let global_n = offset_n + col;
++        if (global_n >= params.n) {
++            continue;
++        }
++        let base = batch_offset + global_n * params.stride_11 + k_outer + group * Q8_GROUP_SIZE;
++        var values: array<vec4<f32>, PACKED_WORDS>;
++        var amax = vec4(0.0);
++        var sum = vec4(0.0);
++        for (var word = 0u; word < PACKED_WORDS; word++) {
++            let i = base + 4u * word;
++            let x = vec4(src1[i], src1[i + 1u], src1[i + 2u], src1[i + 3u]);
++            values[word] = x;
++            amax = max(amax, abs(x));
++            sum += x;
++        }
++        let scale = max(max(amax.x, amax.y), max(amax.z, amax.w)) / 127.0;
++        // f16 に丸めた場合も 0 になる微小値では、逆数を取らない。
++        let inv = 1.0 / max(scale, 1.17549435e-38);
++        activation_scale_sum[group][col] = vec2(scale, dot(sum, vec4(1.0)));
++        for (var word = 0u; word < PACKED_WORDS; word++) {
++            let q = vec4<i32>(round(values[word] * inv));
++            activations[group * PACKED_WORDS + word][col] = pack4xI8(q);
++        }
++    }
++}
++
++fn accumulate_q4_k_q8(acc: ptr<function, array<array<f32, TILE_N>, TILE_M>>,
++                      row_base: u32, col_base: u32, group: u32) {
++    var sums: array<array<i32, TILE_N>, TILE_M>;
++    for (var word = 0u; word < PACKED_WORDS; word++) {
++        let packed_k = group * PACKED_WORDS + word;
++        var weight_tile: array<u32, TILE_M>;
++        for (var tm = 0u; tm < TILE_M; tm++) {
++            weight_tile[tm] = weights[packed_k][row_base + tm];
++        }
++        for (var tn = 0u; tn < TILE_N; tn++) {
++            let activation = activations[packed_k][col_base + tn];
++            for (var tm = 0u; tm < TILE_M; tm++) {
++                sums[tm][tn] += dot4I8Packed(weight_tile[tm], activation);
++            }
++        }
++    }
++
++    for (var tm = 0u; tm < TILE_M; tm++) {
++        let w = weight_scale_bias[group][row_base + tm];
++        for (var tn = 0u; tn < TILE_N; tn++) {
++            let x = activation_scale_sum[group][col_base + tn];
++            // w = d*sc*(q-8) + (8*d*sc-dmin*mn)。定数項には量子化前の和を使う。
++            (*acc)[tm][tn] += (w.x * x.x) * f32(sums[tm][tn]) + w.y * x.y;
++        }
++    }
++}
++#else
+ const TILE_SRC0_SHMEM = TILE_K * WORKGROUP_SIZE_M * TILE_M;
+ const TILE_SRC1_SHMEM = TILE_K * WORKGROUP_SIZE_N * TILE_N;
+ 
+ var<workgroup> shmem: array<f16, TILE_SRC0_SHMEM + TILE_SRC1_SHMEM>;
++#endif
+ 
+ @compute @workgroup_size(TOTAL_WORKGROUP_SIZE)
+ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
+@@ -114,6 +227,15 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
+ 
+     for (var k_outer = 0u; k_outer < params.k; k_outer += TILE_K) {
+ 
++#ifdef PREFILL_Q4_K_DP4A
++        stage_q4_k(thread_id, src0_batch_offset, offset_m, k_outer);
++        stage_q8(thread_id, src1_batch_offset, offset_n, k_outer);
++        workgroupBarrier();
++
++        for (var group = 0u; group < Q8_GROUPS; group++) {
++            accumulate_q4_k_q8(&acc, local_m * TILE_M, local_n * TILE_N, group);
++        }
++#else
+         // see mul_mat_decls.tmpl
+         init_shmem_src0(thread_id, src0_batch_offset, offset_m, k_outer);
+         init_shmem_src1(thread_id, src1_batch_offset, offset_n, k_outer);
+@@ -139,6 +261,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
+             }
+         }
+ 
++#endif
+         workgroupBarrier();
+     }
+ 

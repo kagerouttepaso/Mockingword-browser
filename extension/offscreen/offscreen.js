@@ -7,6 +7,7 @@ import { previewLine } from '../shared/markup.js';
 import { LOG_SOURCE, MSG, OFFSCREEN } from '../shared/messages.js';
 import { LOCAL_DEFAULTS } from '../shared/settings.js';
 import { adapterLabel, chosenAdapter, gpuView, isEngineCrash, parseGpuReport, reportSummary } from './gpu.js';
+import { createSlots } from './slots.js';
 
 /**
  * 取得元は版（コミット）に固定する。配布元はチャットテンプレートだけを何度も更新しており、main から取ると中身が変わる。
@@ -121,26 +122,17 @@ function degradeSteps(parallel) {
   return [...new Set([parallel, 4, 1])].filter((n) => n <= parallel);
 }
 
-/**
- * 同時に計算させるリクエストを、読み込めたスロット数までに抑える。
- * ページは設定の同時実行数で送ってくるので、同時実行数を下げて読み込んだときは、あふれたリクエストをここで順番に待たせる。
- */
-async function acquire(entry) {
-  entry.active ??= 0;
-  entry.waiters ??= [];
-  if (entry.active >= entry.slots) await new Promise((resolve) => entry.waiters.push(resolve));
-  entry.active++;
-  return () => {
-    entry.active--;
-    entry.waiters.shift()?.();
-  };
+/** モデルの切り替え・異常終了で、空き待ちのリクエストに終了を知らせる。 */
+function retire(entry, error) {
+  entry.retired ??= error;
+  entry.slotPool?.close(entry.retired);
 }
 
 /** 指定のモデル・動作モードで読み込んだものを返す。違うものを読み込んでいたら、空けてから読み込み直す。 */
 async function ensure(message) {
   const { model, device = LOCAL_DEFAULTS.device, threads = LOCAL_DEFAULTS.threads, parallel = LOCAL_DEFAULTS.parallel, ubatch = LOCAL_DEFAULTS.ubatch } = message;
   const key = `${model}|${device}|${threads}|${parallel}|${ubatch}`;
-  if (current?.key === key) {
+  if (current?.key === key && !current.retired) {
     const same = current;
     return same.ready.then(() => same);
   }
@@ -149,7 +141,10 @@ async function ensure(message) {
   current = entry;
   entry.ready = (async () => {
     // 別のモデル・設定に切り替えるときは、メモリー（2Bで約2GB）を空けてから読み込む。
-    if (previous) await previous.ready.catch(() => {}).then(() => previous.wllama?.exit()).catch(() => {});
+    if (previous) {
+      retire(previous, new Error('翻訳モデルの設定が切り替わりました。'));
+      await previous.ready.catch(() => {}).then(() => previous.exiting ?? previous.wllama?.exit()).catch(() => {});
+    }
     // どの GPU を使うか・使えるかは推論エンジンが決めて報告する（./gpu.js）。ここでは GPU を求めない。
     const useGpu = device === 'gpu' || (device === 'auto' && !gpuFailure);
     entry.threads = threadsFor(threads);
@@ -213,20 +208,21 @@ async function ensure(message) {
 
 /** 読み込みの状態。読み込みの途中なら loading。 */
 async function status() {
-  if (!current) return { ok: true, loaded: null };
-  const done = await Promise.race([current.ready.then(() => true, () => false), new Promise((r) => setTimeout(() => r(null), 0))]);
-  if (done === null) return { ok: true, loaded: null, loading: current.name };
-  if (!done || !current.wllama) return { ok: true, loaded: null };
+  const entry = current;
+  if (!entry || entry.retired) return { ok: true, loaded: null };
+  const done = await Promise.race([entry.ready.then(() => true, () => false), new Promise((r) => setTimeout(() => r(null), 0))]);
+  if (done === null) return { ok: true, loaded: null, loading: entry.name };
+  if (!done || entry.retired || !entry.wllama) return { ok: true, loaded: null };
   return {
     ok: true,
-    loaded: current.name,
-    device: current.device,
-    threads: current.device === 'cpu' ? (current.wllama.isMultithread() ? current.threads : 1) : null,
-    adapter: current.adapter,
-    gpu: current.gpu ? { ...gpuView(current.gpu), at: current.gpuAt, source: 'loaded', crashed: gpuFailure?.reason ?? null } : null,
-    fallback: current.fallback, // 自動のモードで CPU になった理由（GPU を使えない・計算が止まった）。無ければ null
-    parallel: current.slots - 1, // GPU で同時実行数を下げて読み込んだときは、実際に読み込めた同時実行数
-    ubatch: current.ubatch,
+    loaded: entry.name,
+    device: entry.device,
+    threads: entry.device === 'cpu' ? (entry.wllama.isMultithread() ? entry.threads : 1) : null,
+    adapter: entry.adapter,
+    gpu: entry.gpu ? { ...gpuView(entry.gpu), at: entry.gpuAt, source: 'loaded', crashed: gpuFailure?.reason ?? null } : null,
+    fallback: entry.fallback, // 自動のモードで CPU になった理由（GPU を使えない・計算が止まった）。無ければ null
+    parallel: entry.slots - 1, // GPU で同時実行数を下げて読み込んだときは、実際に読み込めた同時実行数
+    ubatch: entry.ubatch,
   };
 }
 
@@ -293,10 +289,10 @@ function gpuCrashed(entry, error, message) {
     trace(message, 'GPU失敗', { adapter: entry.adapter, error: gpuFailure.error, native: entry.native?.lines.slice(-8) ?? [] });
     console.warn('[Mockingword] GPUの計算が止まりました', gpuFailure.error, entry.native?.lines ?? []);
   }
-  if (current === entry) current = null;
-  if (!entry.exiting) entry.exiting = entry.wllama?.exit().catch(() => {});
   const e = new Error(`GPU の計算が止まりました（${entry.adapter ?? '名前不明'}）。動作モードを自動か CPU にしてください。`);
   e.gpuCrash = true;
+  retire(entry, e);
+  if (!entry.exiting) entry.exiting = entry.wllama?.exit().catch(() => {});
   return e;
 }
 
@@ -304,6 +300,7 @@ async function generate(message, controller) {
   const t0 = performance.now();
   const entry = await ensure(message);
   if (controller.signal.aborted) return { ok: false, cancelled: true };
+  if (entry.retired) throw entry.retired;
   const wllama = entry.wllama;
   const loaded = performance.now();
   let text = '';
@@ -330,11 +327,14 @@ async function generate(message, controller) {
     return lines.slice(0, message.pageRows.length + 1).map((line, i) =>
       i < message.pageRows.length ? previewLine(line, i < lines.length - 1).text : '').join('\n');
   };
-  // 同時実行数を下げて読み込んだときは、ここで空きを待つ。待つ間に取り消されたら生成しない。
-  const release = await acquire(entry);
+  // 先行送信した分や、同時実行数を下げて読み込んだときの超過分はここで空きを待つ。
+  entry.slotPool ??= createSlots(entry.slots);
+  const release = await entry.slotPool.acquire(message.pageBatch, controller.signal);
+  if (!release) return { ok: false, cancelled: true };
   const acquired = performance.now();
   try {
     if (controller.signal.aborted) throw new Error('取り消し済み');
+    if (entry.retired) throw entry.retired;
     await wllama.createCompletion({
       // この経路は温度0固定の翻訳だけ。token-only は自前ビルドの sampling パッチが受け持つ。
       backend_sampling: true,
@@ -369,7 +369,7 @@ async function generate(message, controller) {
   const data = {
     requestId: message.requestId,
     // 読み込み待ち・最初の1字までの待ち（ほかのリクエストの順番待ちを含む）・生成の時間（ミリ秒）
-    // 時間軸に並べるための開始時刻（エポックからのミリ秒）と、同時実行数を下げて読み込んだときの空き待ち
+    // 時間軸に並べるための開始時刻（エポックからのミリ秒）と、スロットの空き待ち
     startAt: Math.round(performance.timeOrigin + t0),
     waitMs: Math.round(acquired - loaded),
     promptTokens: usage?.prompt_tokens,

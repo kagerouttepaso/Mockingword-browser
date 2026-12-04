@@ -7,7 +7,7 @@ import { initBar, removeBar, setBarDone, showBar, updateBar, barMessage } from '
 import { clearNotice, notice, toast, translateSelection } from './bubble.js';
 import { blocksInRange, collect } from './collect.js';
 import { initPageFonts } from './fonts.js';
-import { enqueue, pump, report, resetMeasure, showPartial } from './queue.js';
+import { cancelStale, enqueue, pump, report, resetMeasure, showPartial } from './queue.js';
 import { log, notify, state } from './state.js';
 import { connected } from './para.js';
 import { observe } from './sync.js';
@@ -55,6 +55,7 @@ function start(mode) {
  */
 function stop() {
   state.generation++; // 送ったバッチの返事が後から届いても捨てる
+  cancelStale();
   state.observer?.disconnect();
   state.observer = null;
   state.pending.clear();
@@ -84,6 +85,7 @@ function useTarget(target = 'ja') {
 function retranslate(model) {
   if (!state.started && state.all.size === 0) return;
   state.generation++;
+  cancelStale();
   state.cache.clear();
   state.pending.clear();
   const again = [];

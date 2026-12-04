@@ -13,7 +13,7 @@ wllama `6647c1ea3837b2f0205a300c3bf5ff644aaa06bf`（3.13.0）、llama.cpp `7d7f0
 
 ## オフライン確認
 
-固定版へ cpu 単独、および `commands,sampling,cache,cpu` の順で全パッチの `git apply --check --whitespace=error-all`、適用、`git diff --check` が成功した。ビルド後の object と速度は統率者が確認する。
+固定版へ cpu 単独、および現在の指定で `commands,sampling,cache,cache-release,cpu` に当たる順で全パッチの `git apply --check --whitespace=error-all`、適用、`git diff --check` が成功した。
 
 ## ビルド後に確認する手順
 
@@ -23,7 +23,7 @@ PLaMo 拡張のルートから通常ビルドする。現在の `--patches` は�
 node tools/wllama/build.mjs --variant baseline --patches tools/wllama/patches/cpu
 ```
 
-組合せ比較の指定は `--patches tools/wllama/patches/commands,tools/wllama/patches/sampling,tools/wllama/patches/cache,tools/wllama/patches/cpu`。
+組合せ比較の指定は `--patches tools/wllama/patches/commands,tools/wllama/patches/sampling,tools/wllama/patches/cache,tools/wllama/patches/cache-release,tools/wllama/patches/cpu`。
 
 統率者はビルドのコンテナー内で、対象の CMake build ディレクトリを `BUILD_DIR` に指定して次を実行する。現在の台本では `/cache/configurations/<configurationHash>/build`。upstream の台本では `/source/build`、compat は `/source/build-compat`。
 

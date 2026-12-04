@@ -2,7 +2,8 @@
 import { prepareModelCache, startModelServer, DEFAULT_EXTENSION } from './model-cache.mjs';
 
 const TARGET_TYPES = ['page', 'iframe', 'worker', 'shared_worker', 'service_worker', 'background_page', 'other'];
-export async function installModelInterception(b, prepared, { log = console.log, allowAbortedIntercept = false } = {}) {
+// wllama 4.0.0 は並列/Range 取得で横取り済みのローカル要求を中断（net::ERR_ABORTED）することがあるため既定で許容する。
+export async function installModelInterception(b, prepared, { log = console.log, allowAbortedIntercept = true } = {}) {
   const local = await startModelServer(prepared.entries);
   // 製品が参照する固定URLだけを対象とし、試験ページ自身の通信とHTTPキャッシュを保つ。
   const modelUrls = (prepared.catalog ?? prepared.entries).flatMap((model) => [model.url, model.rawUrl]);

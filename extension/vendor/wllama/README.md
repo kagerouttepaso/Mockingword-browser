@@ -4,19 +4,17 @@
 
 ## 現在のファイルと差し替え状態
 
-現在の JS・WASM は、下表の10フォルダー16パッチを固定版へ重ねた通常版（artifactId `baseline-candidate-f2109d559dc6`、入力 hash `3df206b80d12fc8cf06cc257e8f6042004d8ca214ff46e46280c8b898be9fa74`）。
+現在の JS・WASM は、下表の13フォルダー19パッチを固定版へ重ねた通常版（artifactId `baseline-candidate-42510c6f902c`、入力 hash `bc9d2262f87ede801559dd0d5d4a37e87fb8faef777f10f2c5f365bc76fd0a9d`）。
 
 | ファイル | SHA-256 |
 | --- | --- |
-| `index.js` | `886d591bb7ec65fa2fdfb223dfe4ac8834a621a17fdea0eebbae2445f848be09` |
-| `wasm/wllama.wasm` | `c641af0e005ed7b0844d44a8730aaf3c5fe073b9e57455813eaf9aa6cf7a1491` |
-
-2026-12-04 に同じ入力 hash で `--rebuild --clean` を実行した。JS はバンドルキャッシュを再利用して一致した。WASM は再コンパイル後の SHA-256 が `a8c44982f6700e511ea0e244016329dddebff28c78571a6df14850876f7e3d9d` になった。差は code セクションの3関数（`llama_context::graph_reserve`、`server_decision_context::fill_task_joint`、`llama_kv_cache::state_read_meta`）の命令列113バイトに限られた。命令列が変わる要因は特定できていない。同梱には、速度と訳を検証した表の2ファイルを使用した。
+| `index.js` | `64252126d3fb37ebac8942b4e957cf446ca87fa4523921bd6b4a302065e12dc8` |
+| `wasm/wllama.wasm` | `6f29c1110340d622be7ca7d1a66a5e4da23a04ef41b6f52a593f9f61aa931746` |
 
 作り直すときは、拡張のフォルダーの1つ上（リポジトリ直下）で次を実行し、出力された成果物の2ファイルを一緒に差し替える。
 
 ```powershell
-node tools/wllama/build.mjs --variant baseline --patches tools/wllama/patches/commands,tools/wllama/patches/sampling,tools/wllama/patches/matmul,tools/wllama/patches/result,tools/wllama/patches/prefill,tools/wllama/patches/matmul-h8,tools/wllama/patches/attn,tools/wllama/patches/prefill-m8,tools/wllama/patches/sampling-stable,tools/wllama/patches/adapter
+node tools/wllama/build.mjs --variant baseline --patches tools/wllama/patches/commands,tools/wllama/patches/sampling,tools/wllama/patches/matmul,tools/wllama/patches/result,tools/wllama/patches/prefill,tools/wllama/patches/matmul-h8,tools/wllama/patches/attn,tools/wllama/patches/prefill-m8,tools/wllama/patches/sampling-stable,tools/wllama/patches/adapter,tools/wllama/patches/cache-release,tools/wllama/patches/mmvq-opt,tools/wllama/patches/prefill-dp4a
 ```
 
 ## 自前ビルドの固定入力
@@ -46,6 +44,9 @@ node tools/wllama/build.mjs --variant baseline --patches tools/wllama/patches/co
 | prefill-m8 | `0001-widen-kquant-thread-tile.patch` | 原文読み込み時の Q4_K/Q6_K の行列積で、1スレッドの受け持ちを 4×8 から 8×8 へ広げる（共有メモリー16KB、GPU名では分けない） |
 | sampling-stable | `0001-keep-token-only-slot-samplers.patch` | 温度0の翻訳の sampler を全スロットへ最初に付けて保持し、バッチの開始・終了ごとの計算グラフの取り直し（reserve）をなくす（N1） |
 | adapter | `0001-select-adapter-retry-device-probe.patch`、`0002-probe-backend-without-model.patch` | GPU を3通りの `powerPreference` で求めて shader-f16 を持つものを使い、デバイスの取得を再試行し、検算が合わなければ GPU を使わない。結果を拡張機能へ1行で報告する（sakutto 0007 の移植）。モデルなしで推論エンジンを起動して報告を受け取る `probeBackend()` を足す |
+| cache-release | `0001-release-uncached-slots.patch` | `cache_prompt: false` の要求が完了した時点で KV を解放し、後続の `prompt_save()` による GPU→ホスト読み戻しを省く（N10） |
+| mmvq-opt | `0001-reduce-k-quant-loads-and-barriers.patch` | decode の Q4_K を16バイト単位で読み込み、Q6_K は隣接ロードを共有し、subgroup reduction の workgroup barrier を全列1回にまとめる（A3） |
+| prefill-dp4a | `0001-use-q8-dot-product-for-q4-k-prefill.patch` | `packed_4x8_integer_dot_product` 対応 GPU で、prefill の Q4_K 行列積に Q8 活性量子化＋`dot4I8Packed` を使う（非対応 GPU と Q6_K は既存経路へフォールバック、A2） |
 
 H6 の `samplers: ["temperature"]` は offscreen の要求設定として採用する。`attn`（H5）は修正・再計測後の採用版を含む。`cpu`・`cache`・計測用 `profile` もこの採用一覧には含めず、採否は各実験で確定する。
 

@@ -20,6 +20,10 @@ export function forget(requestId) {
   cancelled.delete(requestId);
 }
 
+function throwIfCancelled(requestId) {
+  if (cancelled.has(requestId)) throw new CancelledError();
+}
+
 let creating = null;
 
 /** Offscreen Documentを、まだ無ければ作る（拡張機能につき1つ）。 */
@@ -37,6 +41,7 @@ async function ensureOffscreen() {
  */
 async function send(message) {
   for (let i = 0; i < 50; i++) {
+    if (message.type === MSG.COMPLETE) throwIfCancelled(message.requestId);
     try {
       const r = await chrome.runtime.sendMessage({ target: OFFSCREEN, ...message });
       if (r !== undefined) return r;
@@ -80,7 +85,7 @@ export function streamPartial(message) {
 }
 
 /**
- * 1回の生成。options：{ model, device, threads, parallel, ubatch, source, target, form, requestId, debugLog }。
+ * 1回の生成。pageBatch はページ・PDFの翻訳に使い、Offscreen Documentでスロットを1本空ける。
  * text の行数を lines として渡し、まとめ訳しで送った行数より多く出し始めたらOffscreen Documentが打ち切る。
  * onPartial(訳文の途中)・onTokens(増えたトークン数) を渡すと、生成の途中を受け取る（ページの翻訳の requestId とは併用しない）。
  */
@@ -109,9 +114,8 @@ export async function complete(text, options) {
 }
 
 async function completeOnce(text, options) {
-  if (options.requestId && cancelled.has(options.requestId)) throw new CancelledError();
+  throwIfCancelled(options.requestId);
   await ensureOffscreen();
-  if (options.requestId && cancelled.has(options.requestId)) throw new CancelledError();
   const r = await send({
     type: MSG.COMPLETE,
     requestId: options.requestId,
@@ -124,6 +128,7 @@ async function completeOnce(text, options) {
     prompt: buildPrompt(text, options),
     maxTokens: maxTokensFor(text),
     lines: text.split('\n').length,
+    pageBatch: !!options.pageBatch,
     sourceChars: text.length, // 訳文が原文よりずっと長くなるまでは、繰り返しで打ち切らない
     pageRows: options.pageRows, // 生成する行 → キャッシュにあった行も含むページ側の行
     previewId: options.previewId,
@@ -131,6 +136,7 @@ async function completeOnce(text, options) {
     noCache: !!options.noCache, // 速さの調整だけ：前のリクエストの読み込み済み原文を使わせない（background/tune.js）
     stop: STOP,
   });
+  throwIfCancelled(options.requestId);
   if (r?.cancelled) throw new CancelledError();
   if (!r?.ok) throw new TranslateError(`翻訳に失敗しました：${r?.error ?? '返事がありません'}`);
   return r;

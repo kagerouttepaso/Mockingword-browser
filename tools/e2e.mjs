@@ -196,21 +196,29 @@ try {
   await message(b, { type: 'page-action', tabId, action: 'stop' });
 
   // ---- 選択範囲の「訳」アイコンと吹き出し ----
-  await click(b, page.session, 900, 800);
+  await b.send('Target.activateTarget', { targetId: page.targetId });
+  await b.eval(page.session, `getSelection().removeAllRanges()`);
   await dragSelect(b, page.session, '#p4', 2, 500);
-  const icon = await b.eval(page.session, `(() => { const h = document.querySelector('html > .plamo-ui-host'); return h ? { x: parseFloat(h.style.left) + 14, y: parseFloat(h.style.top) + 14 } : null; })()`);
-  t.check('文章を選ぶと「訳」アイコンが出る', !!icon);
+  const icon = await b.waitFor(() => b.eval(page.session, `(() => {
+    const host = document.querySelector('html > .plamo-ui-host[translate="no"]');
+    if (!host) return null;
+    const { x, y, width, height } = host.getBoundingClientRect();
+    return width > 0 && height > 0 && { x: x + width / 2, y: y + height / 2 };
+  })()`), 5000, 100);
+  t.check('文章を選ぶと「訳」アイコンが出る', !!icon,
+    icon ? '' : await b.eval(page.session, `JSON.stringify({ selection: getSelection().toString(), focused: document.hasFocus() })`));
+  let bubble;
   if (icon) {
     await click(b, page.session, icon.x, icon.y);
-    const bubble = await b.waitFor(async () => {
+    bubble = await b.waitFor(async () => {
       const s = await b.eval(page.session, `document.querySelector('.plamo-bubble')?.innerText ?? ''`);
       return s && !s.startsWith('翻訳中') && s;
     }, 20000);
-    t.check('アイコンを押すと吹き出しに訳が出る', /テキスト翻訳で開く/.test(bubble ?? ''), bubble?.replace(/\s+/g, ' '));
     await b.screenshot(page.session, path.join(SHOTS, 'bubble.png'));
   }
+  t.check('アイコンを押すと吹き出しに訳が出る', /テキスト翻訳で開く/.test(bubble ?? ''), bubble?.replace(/\s+/g, ' '));
   await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, page.session);
-  await click(b, page.session, 900, 800);
+  await b.eval(page.session, `getSelection().removeAllRanges()`);
   await dragSelect(b, page.session, '#ja', 2, 300);
   t.check('日本語を選んでもアイコンは出ない', !(await b.eval(page.session, `!!document.querySelector('html > .plamo-ui-host')`)));
 

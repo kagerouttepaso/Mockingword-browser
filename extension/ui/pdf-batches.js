@@ -1,36 +1,28 @@
-import { MSG, PDF_BATCH_PORT } from '../shared/messages.js';
+import { MSG } from '../shared/messages.js';
+import { requestTranslation } from '../shared/translation-request.js';
 
 export function createPdfBatchRequests(connect) {
-  let sequence = 0;
   const inflight = new Set();
   return {
-    /** texts を訳文の言語 target へ訳す。 */
-    translate(texts, target, onPartial) {
-      const id = ++sequence;
-      return new Promise((resolve, reject) => {
-        const port = connect({ name: PDF_BATCH_PORT });
-        const finish = (result) => {
-          if (!inflight.delete(finish)) return;
-          port.disconnect();
-          if (result?.ok) resolve(result.results);
-          else reject(new Error(result?.cancelled ? '翻訳が取り消されました' : result?.error ?? '翻訳の接続が切れました'));
-        };
-        inflight.add(finish);
-        port.onDisconnect.addListener(() => finish());
-        port.onMessage.addListener((message) => {
-          if (!inflight.has(finish)) return;
-          if (message.type === MSG.SHOW_PARTIAL) onPartial?.(message.lines);
-          else finish(message);
-        });
-        try {
-          port.postMessage({ type: MSG.TRANSLATE_BATCH, texts, id, target });
-        } catch (e) {
-          finish({ error: e.message });
-        }
+    async translate(texts, target, onPartial, onRetry) {
+      const request = requestTranslation(connect, { type: MSG.TRANSLATE_BATCH, texts, target }, {
+        onProgress: ({ lines }) => onPartial?.(lines),
+        onRetry(reason) {
+          onPartial?.(texts.map((_, i) => ({ i, text: '', complete: false })));
+          onRetry?.(reason);
+        },
       });
+      inflight.add(request);
+      try {
+        const result = await request.result;
+        if (result.ok) return result.results;
+        throw new Error(result.cancelled ? '翻訳が取り消されました' : result.error ?? '翻訳に失敗しました。');
+      } finally {
+        inflight.delete(request);
+      }
     },
     cancel() {
-      for (const finish of inflight) finish({ cancelled: true });
+      for (const request of inflight) request.cancel();
     },
   };
 }

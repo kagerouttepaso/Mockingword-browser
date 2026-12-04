@@ -3,31 +3,21 @@
 // メモリーを空けるときは、Service Workerがこのページごと閉じる（未使用が続いたとき・「モデルを解放」）。設計は docs/03_翻訳コア.md。
 import { LogLevel, Wllama } from '../vendor/wllama/index.js';
 import { runaway } from '../shared/text.js';
-import { previewLine } from '../shared/markup.js';
 import { LOG_SOURCE, MSG, OFFSCREEN } from '../shared/messages.js';
 import { LOCAL_DEFAULTS } from '../shared/settings.js';
 import { adapterLabel, chosenAdapter, gpuView, isEngineCrash, parseGpuReport, reportSummary } from './gpu.js';
-import { createSlots } from './slots.js';
-
-/**
- * 取得元は版（コミット）に固定する。配布元はチャットテンプレートだけを何度も更新しており、main から取ると中身が変わる。
- * 初回だけ取得し、wllama が OPFS（拡張機能の中のファイル置き場）に保存する。
- */
-const MODELS = {
-  '0.8B': {
-    url: 'https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/e10c327b7a7ce84ffc427cb4b09360b781429fda/plamo-3-translate-0.8b-Q4_K_M.gguf',
-    size: 573126848,
-  },
-  '2B': {
-    url: 'https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF/resolve/232fbd7916519edecddfdae0beae7e76fe70453f/plamo-3-translate-2b-Q4_K_M.gguf',
-    size: 1807199392,
-  },
-};
+import { createSlots } from '../shared/slots.js';
+import { MODELS, modelFileLock } from '../shared/models.js';
+import { modelFiles } from './model-files.js';
+import { createPartialReporter } from '../shared/generation.js';
 
 /** 推論エンジン（wllama の WASM）。 */
 const WASM_URL = chrome.runtime.getURL('vendor/wllama/wasm/wllama.wasm');
 
 /** 1スロット（同時に訳す1本）あたりの文脈の長さ（トークン）。 */
+const cache = new Wllama({ default: WASM_URL }).cacheManager;
+const files = modelFiles(cache);
+
 const CTX_PER_SLOT = 4096;
 
 // ---------------- モデルの読み込み ----------------
@@ -78,14 +68,14 @@ function threadsFor(requested) {
  */
 async function load(name, device, threads, slots, ubatch) {
   const native = nativeLog();
-  const wllama = new Wllama({ default: WASM_URL }, { logger: native.logger });
+  const wllama = new Wllama({ default: WASM_URL }, { logger: native.logger, cacheManager: cache });
   let lastReport = 0;
   try {
-    await loadInto(wllama, name, device, threads, slots, ubatch, (now) => {
+    await navigator.locks.request(modelFileLock(name), () => loadInto(wllama, name, device, threads, slots, ubatch, (now) => {
       if (now - lastReport < 500) return false;
       lastReport = now;
       return true;
-    });
+    }));
   } catch (e) {
     // 読み込みに失敗した分の GPU メモリーを空けてから、呼び出し元が同時実行数を下げて試し直す。
     await wllama.exit().catch(() => {});
@@ -252,6 +242,36 @@ async function checkGpu() {
 
 /** 生成中のリクエスト。番号 → 中止の仕掛け。Service Workerからの取り消しで止める。 */
 const running = new Map();
+const attempts = new Map();
+const active = new Set();
+let deletion = Promise.resolve();
+
+function translate(message) {
+  const key = message.generationId;
+  if (key && attempts.has(key)) return attempts.get(key);
+  const result = complete(message);
+  active.add(result);
+  if (key) attempts.set(key, result);
+  const clean = () => { active.delete(result); attempts.delete(key); };
+  result.then(clean, clean);
+  return result;
+}
+
+function deleteModel(name) {
+  const pending = [...active];
+  const result = deletion.then(async () => {
+    await Promise.allSettled(pending);
+    return navigator.locks.request(modelFileLock(name), async () => {
+      if (current?.name === name) {
+        await (current.exiting ?? current.wllama?.exit());
+        current = null;
+      }
+      return files.remove(name);
+    });
+  });
+  deletion = result.catch(() => {});
+  return result;
+}
 
 /** 調査用のログをService Workerへ送る（設定の「調査用のログ」がオンのときだけ）。 */
 function trace(message, event, data) {
@@ -268,6 +288,8 @@ async function complete(message) {
   if (!running.has(key)) running.set(key, new Set());
   running.get(key).add(controller);
   try {
+    await deletion;
+    if (controller.signal.aborted) return { ok: false, cancelled: true };
     return await generate(message, controller);
   } catch (e) {
     // GPU の計算が止まったら、自動のモードでは CPU で読み込み直して1回だけ訳し直す（ensure が gpuFailure を見て CPU を選ぶ）。
@@ -307,26 +329,10 @@ async function generate(message, controller) {
   let keep = 0;
   let usage = null;
   let first = 0;
-  // Web・PDFの翻訳は、完了した行と最後の行の文末までを、変化したときだけ0.25秒おきまでに知らせる。
-  // stream（テキスト翻訳）は行の区切りを待たず0.1秒おきに、生成したトークン数（受け取った回数）も添えて知らせる。
-  let lastPartial = -Infinity;
-  let sent = '';
   let pieces = 0;
-  const partial = () => {
-    const now = performance.now();
-    if (now - lastPartial < (message.stream ? 100 : 250)) return;
-    lastPartial = now;
-    const snapshot = message.stream ? text : pagePreview();
-    if (!message.stream && snapshot === sent) return;
-    sent = snapshot;
-    chrome.runtime.sendMessage({ type: MSG.PARTIAL, requestId: message.requestId, text: snapshot,
-      pageRows: message.pageRows, previewId: message.previewId, tokens: pieces }).catch(() => {});
-  };
-  const pagePreview = () => {
-    const lines = text.split('\n');
-    return lines.slice(0, message.pageRows.length + 1).map((line, i) =>
-      i < message.pageRows.length ? previewLine(line, i < lines.length - 1).text : '').join('\n');
-  };
+  const partial = createPartialReporter(message, (update) => {
+    chrome.runtime.sendMessage({ type: MSG.PARTIAL, ...update }).catch(() => {});
+  });
   // 先行送信した分や、同時実行数を下げて読み込んだときの超過分はここで空きを待つ。
   entry.slotPool ??= createSlots(entry.slots);
   const release = await entry.slotPool.acquire(message.pageBatch, controller.signal);
@@ -355,7 +361,7 @@ async function generate(message, controller) {
         text += chunk.choices?.[0]?.text ?? chunk.content ?? '';
         usage = chunk.usage ?? usage;
         if (!keep && (keep = runaway(text, message.lines, message.sourceChars))) controller.abort();
-        else if (message.pageRows || message.stream) partial();
+        else partial(text, pieces);
       },
     });
   } catch (e) {
@@ -400,7 +406,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   const handle = async () => {
     switch (message.type) {
       case MSG.COMPLETE:
-        return complete(message);
+        return translate(message);
+      case MSG.MODEL_FILES:
+        return files.list();
+      case MSG.MODEL_DELETE:
+        return deleteModel(message.model);
+      case MSG.MODEL_READ:
+        return files.read(message.model, message.offset, message.size);
       case MSG.MODEL_STATUS:
         return status();
       case MSG.MODEL_GPU_CHECK:

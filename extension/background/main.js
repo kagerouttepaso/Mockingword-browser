@@ -1,18 +1,23 @@
 // 拡張機能のService Workerの入口。起動時の準備と、ほかの部品からのメッセージの振り分けだけを行う。
 // 部品の全体像とメッセージの流れは docs/02_アーキテクチャ.md。
 
-import { LOG_SOURCE, LOG_TAG, MSG, OFFSCREEN, PDF_BATCH_PORT } from '../shared/messages.js';
-import { CancelledError, cancel, checkGpu, forget, previewRows, status, streamPartial, unload } from '../core/engine.js';
+import { LOG_SOURCE, LOG_TAG, MSG, OFFSCREEN } from '../shared/messages.js';
+import { CancelledError, cancel, checkGpu, deleteModel, forget, modelFiles, previewRows, status, streamPartial } from '../core/engine.js';
 import { lookupCached, translateBatch, translateLines, translateText } from '../core/translator.js';
 import { clear as clearCache, stats as cacheStats } from '../core/cache.js';
 import { clearFontCache, fontCacheStats, getFontCatalog, loadPageFont } from '../core/fonts.js';
 import { migrate, settings } from './config.js';
+import { listenForTranslations, unloadTranslations } from './translation-ports.js';
+import { checkNative, nativeLoaded, nativeStatus, openNativeUpdate, setUpNative } from './native.js';
 import { normalizeTarget } from '../shared/languages.js';
+import { MODELS } from '../shared/models.js';
 import { addLog, clearLogs, logs } from './logs.js';
 import { lastUse, markUse, startIdleCheck } from './idle.js';
 import { buildMenus, fitMenus } from './menus.js';
 import { autoTune, speedTest, stopTune, tuning } from './tune.js';
 import { isPdf, isViewer, onPageLoaded, openTextPage, pageAction, rememberDocument, rememberPageState, sendToPage, setBadge, switchModel } from './pages.js';
+
+setUpNative();
 
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   await migrate(reason);
@@ -76,7 +81,7 @@ const handlers = {
       forget(requestId); // 番号はページごとに1から振り直すので、次のページの同じ番号を取り消さない
     }
   },
-  async [MSG.TRANSLATE_ONE](message, sender, options) {
+  async [MSG.TRANSLATE_ONE](message, sender, options, publish) {
     lastTabId = sender.tab?.id ?? lastTabId;
     await markUse();
     // テキスト翻訳のページは原文と訳文の言語を自分で選び、行ごとに訳す（lines）。ほかは設定の訳文の言語へ訳す。
@@ -86,7 +91,7 @@ const handlers = {
     // 速さは最初のトークンからの時間で割る（モデルの読み込み・原文の読み込みの待ちを入れない）。
     let tokens = 0;
     let firstAt = 0;
-    if (message.stream && message.lines) {
+    if ((message.stream || publish) && message.lines) {
       let last = 0;
       options.onTokens = (n) => {
         tokens += n;
@@ -95,7 +100,9 @@ const handlers = {
       options.onUpdate = (text) => {
         if (Date.now() - last < 100) return;
         last = Date.now();
-        chrome.runtime.sendMessage({ type: MSG.TEXT_PARTIAL, stream: message.stream, text, tokens, genMs: firstAt ? last - firstAt : 0 }).catch(() => {});
+        const update = { type: MSG.TEXT_PARTIAL, stream: message.stream, text, tokens, genMs: firstAt ? last - firstAt : 0 };
+        if (publish) publish(update);
+        else chrome.runtime.sendMessage(update).catch(() => {});
       };
     }
     const text = message.lines ? await translateLines(message.text, options) : await translateText(message.text, options);
@@ -145,7 +152,7 @@ const handlers = {
     return { ok: true };
   },
   async [MSG.STATUS](_message, _sender, options) {
-    return { ok: true, ...(await status()), model: options.model, idleMinutes: options.idleMinutes, lastUse: await lastUse() };
+    return { ok: true, ...(await status()), nativeLoaded: nativeLoaded(), model: options.model, idleMinutes: options.idleMinutes, lastUse: await lastUse() };
   },
   async [MSG.GPU_CHECK]() {
     // 速さの調整の途中は、推論エンジンをもう1つ起動して測定に混ざらないよう、確かめない。
@@ -156,8 +163,23 @@ const handlers = {
   },
   async [MSG.UNLOAD]() {
     if (tuning()) return { ok: false, error: '速さの調整の途中です。' };
-    await unload();
+    await unloadTranslations();
     return { ok: true };
+  },
+  [MSG.NATIVE_STATUS]: nativeStatus,
+  [MSG.NATIVE_CHECK](message, sender) {
+    if (isOptionsPage(sender)) return checkNative(message.checkUpdates !== false);
+    return { ok: false };
+  },
+  [MSG.NATIVE_UPDATE](_message, sender) {
+    if (isOptionsPage(sender)) return openNativeUpdate();
+    return { ok: false };
+  },
+  [MSG.MODEL_FILES](_message, sender) {
+    return isOptionsPage(sender) ? modelFiles() : { ok: false };
+  },
+  [MSG.MODEL_DELETE](message, sender) {
+    return isOptionsPage(sender) ? deleteModel(message.model) : { ok: false };
   },
   async [MSG.SPEED_TEST](_message, _sender, options) {
     return speedTest(options);
@@ -229,27 +251,26 @@ const handlers = {
   },
 };
 
-// PDFの拡張機能ページには tabs.sendMessage で送れない。依頼元が開いた Port だけに途中経過と結果を返す。
-chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== PDF_BATCH_PORT || port.sender?.url?.split(/[?#]/, 1)[0] !== chrome.runtime.getURL('ui/pdf.html')) return;
-  let requestId;
-  let disconnected = false;
-  const send = (value) => { if (!disconnected) port.postMessage(value); };
-  port.onDisconnect.addListener(() => {
-    disconnected = true;
-    if (batches.has(requestId)) cancel(requestId).catch(() => {});
-  });
-  port.onMessage.addListener(async (message) => {
-    if (requestId || message.type !== MSG.TRANSLATE_BATCH) return;
-    requestId = requestIdOf(port.sender, message.id, true);
-    try {
-      const result = await handlers[MSG.TRANSLATE_BATCH](message, port.sender, (lines) => send({ type: MSG.SHOW_PARTIAL, lines }));
-      send(result);
-    } catch (e) {
-      console.error(`${LOG_TAG} Service Worker で失敗`, message.type, e?.stack ?? e);
-      send({ ok: false, error: e.message });
-    }
-  });
+function isOptionsPage(sender) {
+  return sender.url?.split(/[?#]/, 1)[0] === chrome.runtime.getURL('ui/options.html');
+}
+
+listenForTranslations(async (message, sender, requestId, publish, onFallback) => {
+  lastTabId = sender.tab?.id ?? lastTabId;
+  const options = withTarget(await settings(), message);
+  options.requestId = requestId;
+  options.operation = message.operation;
+  options.onFallback = onFallback;
+  if (options.operation.attempt === 2 && Object.hasOwn(MODELS, message.model)) options.model = message.model;
+  publish({ type: MSG.TRANSLATION_ACCEPTED, model: options.model });
+  if (message.type === MSG.TRANSLATE_ONE) return handlers[MSG.TRANSLATE_ONE](message, sender, options, publish);
+  await markUse();
+  const onPreview = (lines) => publish({ type: MSG.SHOW_PARTIAL, lines });
+  const started = Date.now();
+  const result = await translateBatch(message.texts, { ...options, onPreview, pageBatch: true });
+  addLog(LOG_SOURCE.background, '完了', { requestId, ms: Date.now() - started, requests: result.stats.requests, fallback: result.stats.fallback });
+  await markUse();
+  return { ok: true, model: options.model, ...result };
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

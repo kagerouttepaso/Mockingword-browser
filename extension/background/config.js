@@ -14,7 +14,9 @@ const OLD_MODELS = { 'local-0.8B': '0.8B', 'local-2B': '2B', '2B': '0.8B', '0.8B
 /** 翻訳のたびに読む設定。同期する設定（sync）とPCごとの設定（local）を合わせる。source は空なら null（自動）。target は一覧にある言語にそろえる。 */
 export async function settings() {
   const [s, l] = await Promise.all([chrome.storage.sync.get(DEFAULTS), chrome.storage.local.get(LOCAL_DEFAULTS)]);
-  return { ...s, ...normalizeLocal(l), source: s.source || null, target: normalizeTarget(s.target), idleMinutes: Number(s.idleMinutes) };
+  const idleMinutes = Number(s.idleMinutes);
+  return { ...s, ...normalizeLocal(l), source: s.source || null, target: normalizeTarget(s.target),
+    idleMinutes: Number.isInteger(idleMinutes) && idleMinutes >= 0 && idleMinutes <= 60 ? idleMinutes : DEFAULTS.idleMinutes };
 }
 
 /** 入れたとき・更新したとき：古い設定を移す。 */

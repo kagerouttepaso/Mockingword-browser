@@ -118,7 +118,7 @@ export async function translateLines(text, options) {
     shown[i] = t;
     options.onUpdate(shown.join('\n').trimEnd());
   };
-  await Promise.all(chunk(items).map(async (group) => {
+  await collectTranslations(chunk(items).map(async (group) => {
     const onLines = options.onUpdate ? (k, t) => show(group[k].i, t) : undefined;
     const { results } = await translateBatch(group.map((x) => x.text), onLines ? { ...options, onLines } : options);
     group.forEach((x, k) => {

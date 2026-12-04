@@ -69,6 +69,29 @@
     <small>ボタンのメニューからも切り替えられます。訳したページで切り替えると、新しいモデルで訳し直します。</small>
   </fieldset>
 
+  <fieldset id="native-section" hidden>
+    <legend>ネイティブ実行（Windows）</legend>
+    <label><input type="checkbox" id="nativeHelper"> 同じPCに導入したヘルパーで翻訳を高速化する</label>
+    <small>許可してオンにすると、原文を同じPCのヘルパーに渡します。ヘルパーが使えない場合はブラウザー内で翻訳を続けます。動作モードで CPU を選んだ場合と速度の測定はブラウザー内で実行します。</small>
+    <div class="tune-box">
+      <div><span id="native-state" role="status"></span><br><small id="native-detail"></small></div>
+      <button id="native-check" disabled>接続を確認</button>
+    </div>
+    <p><small id="native-route"></small> <small id="native-reason"></small></p>
+    <progress id="native-progress" aria-label="モデルの準備" hidden></progress>
+    <small id="native-progress-text"></small>
+    <p><small id="native-available"></small> <button id="native-update" hidden>更新を開始</button></p>
+    <p id="native-notice" role="status"></p>
+    <small><a id="native-releases" target="_blank" rel="noreferrer">公式 GitHub Releases</a> からインストーラーを取得し、公開の SHA-256 と照合してください。署名がないため、Windows SmartScreen の警告が出ることがあります。照合済みのファイルを実行する場合は「詳細情報」→「実行」を選びます。組織の設定で実行できない場合は、ブラウザー内の翻訳を使えます。</small>
+  </fieldset>
+
+  <fieldset>
+    <legend>ブラウザー内モデルの管理</legend>
+    <div id="model-files"></div>
+    <button id="model-files-refresh" type="button">容量を再確認</button>
+    <p id="model-files-status" role="status">保存状況を確認しています…</p>
+  </fieldset>
+
   <fieldset>
     <legend>このPCの性能に合わせる</legend>
     <small>この欄の設定はPCごとに保存し、ほかのPCへ同期しません（内蔵GPUのPCと単体GPUのPCで合う値が違うため）。

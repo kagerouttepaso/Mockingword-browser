@@ -12,6 +12,7 @@
     "unlimitedStorage",
     "alarms"
   ],
+  "optional_permissions": ["nativeMessaging"],
   "host_permissions": [
     "http://*/*",
     "https://*/*",

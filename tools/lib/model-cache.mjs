@@ -46,7 +46,9 @@ export function parseModelCatalog(source) {
   return catalog;
 }
 export function readModelCatalog(extension = DEFAULT_EXTENSION) {
-  return parseModelCatalog(fs.readFileSync(path.join(extension, 'offscreen/offscreen.js'), 'utf8'));
+  const shared = path.join(extension, 'shared/models.js');
+  // 比較対象がモデル一覧の移動前でも再生できるようにする。
+  return parseModelCatalog(fs.readFileSync(fs.existsSync(shared) ? shared : path.join(extension, 'offscreen/offscreen.js'), 'utf8'));
 }
 export async function fileSha256(file) {
   const hash = crypto.createHash('sha256');

@@ -39,7 +39,7 @@ internal sealed class Maintenance : IDisposable
 
     internal void ClearState() => File.Delete(StateFile);
 
-    internal bool TryAdmit()
+    internal bool TryAdmit(string origin)
     {
         using var updater = Installation.CreateMutex("Updater");
         // 更新側と同じ順で Mutex を取る。更新の照会・取得中にもホストは受付できる。
@@ -48,6 +48,8 @@ internal sealed class Maintenance : IDisposable
         {
             return Locked(() =>
             {
+                if (Installation.ReadOrigins()?.Contains(origin, StringComparer.Ordinal) != true)
+                    return false;
                 var state = State();
                 if (state is not null)
                 {

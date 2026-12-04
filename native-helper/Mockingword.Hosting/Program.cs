@@ -5,13 +5,13 @@ using Mockingword.Models;
 using Mockingword.Runtime;
 using Mockingword.Windows;
 
-if (args.Length == 0 || args[0] != Installation.Origin)
+if (args.Length == 0)
     return 1;
 
 try
 {
     using var maintenance = new Maintenance();
-    if (!maintenance.TryAdmit())
+    if (!maintenance.TryAdmit(args[0]))
         return 1;
 
     using var shutdown = new CancellationTokenSource();

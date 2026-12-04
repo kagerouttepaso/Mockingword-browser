@@ -23,8 +23,13 @@ internal static partial class Program
         }
 
         using var updater = Installation.CreateMutex("Updater");
+        bool originCommand = args.Length > 0 && (args[0] is "--allow-origin" or "--reset-origins");
         if (!Maintenance.Take(updater, TimeSpan.Zero))
-            return 0;
+        {
+            if (originCommand)
+                Show("更新処理が終了してから、開発用拡張の接続許可を変更してください。");
+            return originCommand ? 1 : 0;
+        }
         try
         {
             bool restarted = false;
@@ -42,6 +47,8 @@ internal static partial class Program
                 Show("ネイティブヘルパーの保守処理が完了していません。保守処理が終了しても開けない場合は、公式のインストーラーを再実行してください。");
                 return 1;
             }
+            if (originCommand)
+                return ChangeOrigins(maintenance, args);
             if (restarted)
             {
                 Show($"ネイティブヘルパーを {updates.CurrentVersion} に更新しました。");
@@ -87,10 +94,35 @@ internal static partial class Program
         }
         catch
         {
-            Show("更新を完了できませんでした。公式の配布ページから最新版を確認してください。");
+            Show(originCommand ? "開発用拡張の接続許可を変更できませんでした。" :
+                "更新を完了できませんでした。公式の配布ページから最新版を確認してください。");
             return 1;
         }
         finally { updater.ReleaseMutex(); }
+    }
+
+    private static int ChangeOrigins(Maintenance maintenance, string[] args)
+    {
+        bool reset = args is ["--reset-origins"];
+        string? origin = args is ["--allow-origin", var id] ? Installation.OriginForId(id) : null;
+        if (!reset && origin is null)
+        {
+            Show("使い方：--allow-origin <32文字の拡張 ID> または --reset-origins");
+            return 1;
+        }
+
+        maintenance.Locked(() =>
+        {
+            if (maintenance.State() is not null)
+                throw new InvalidOperationException();
+            string[] origins = reset ? [Installation.StoreOrigin] :
+                [.. (Installation.ReadOrigins() ?? [Installation.StoreOrigin]).Append(origin!).Distinct(StringComparer.Ordinal)];
+            Installation.Register(origins);
+            return true;
+        });
+        Show(reset ? "接続を許可する拡張を Chrome ウェブストア版のみに戻しました。" :
+            "開発用拡張の接続を許可しました。ブラウザーで拡張機能を再読み込みしてください。");
+        return 0;
     }
 
     private sealed class StableGithubSource() : GithubSource(ReleaseSource, null, prerelease: false)
@@ -116,13 +148,13 @@ internal static partial class Program
         VelopackApp.Build().SetArgs(args).SetAutoApplyOnStartup(false)
             .OnAfterInstallFastCallback(_ => maintenance.Locked(() =>
             {
-                Installation.Register();
+                Installation.Register([Installation.StoreOrigin]);
                 maintenance.ClearState();
                 return true;
             }))
             .OnAfterUpdateFastCallback(_ => maintenance.Locked(() =>
             {
-                Installation.Register();
+                Installation.Register(Installation.ReadOrigins() ?? [Installation.StoreOrigin]);
                 return true;
             }))
             .OnBeforeUninstallFastCallback(_ => maintenance.Locked(() =>

@@ -7,7 +7,7 @@ Windows で「ネイティブ実行」を有効にしたとき、同じ PC の V
 1. 公式の配布ページから Windows 用のインストーラーと、対応する SHA-256 ファイルを取得します。[Mockingword の公式配布ページ](https://github.com/kagerouttepaso/Mockingword-browser/releases)
 2. PowerShell で `Get-FileHash .\MockingwordHelper-win-Setup.exe -Algorithm SHA256` を実行し、`Hash` が公開された SHA-256 と一致することを確認します。
 3. インストーラーを開きます。このインストーラーは署名なしで配布するため、SmartScreen の警告が出る場合があります。実行する場合は「詳細情報」から「実行」を選びます。組織のポリシーで実行できない場合は、拡張機能のブラウザー内翻訳を利用できます。
-4. 拡張機能の設定で「ネイティブ実行」を有効にします。更新するときは、同じ設定画面から「アップデータを開く」を選び、対象の版を確認します。
+4. 拡張機能の設定で「ネイティブ実行」を有効にします。更新するときは、同じ設定画面から「更新を開始」を選び、開いたアップデータで対象の版を確認します。
 
 Chrome、Brave、Edge の登録は、インストール時に現在の Windows ユーザーに対して行います。Vulkan GPU でモデルを読み込めないときはブラウザー内で翻訳します。
 
@@ -25,6 +25,17 @@ $dotnet = "$env:LOCALAPPDATA/Microsoft/dotnet/dotnet.exe" # SDK をインスト�
 ```
 
 `MockingwordHelper.exe` が Native Messaging を受け付け、`MockingwordUpdater.exe` がインストール時のブラウザー登録と更新を担当します。両方を Native AOT で発行します。プロトコル、モデル保存、Vulkan 版サーバーの起動・推論はそれぞれ別プロジェクトです。[ネイティブヘルパーの設計](../docs/14_ネイティブヘルパー.md)
+
+### ローカルの拡張機能から接続する
+
+通常インストールでは Chrome ウェブストア版だけが接続できます。ローカルのフォルダーから読み込んだ拡張機能を試す場合は、`brave://extensions` などの拡張機能管理画面でデベロッパー モードをオンにし、対象の拡張機能の ID を確認します。
+
+```powershell
+$updater = "$env:LOCALAPPDATA\MockingwordHelper\current\MockingwordUpdater.exe"
+Start-Process -FilePath $updater -ArgumentList '--allow-origin', '<32文字の拡張 ID>' -Wait
+```
+
+拡張機能を再読み込みし、設定の「ネイティブ実行」で接続を確認します。追加した ID はヘルパーを更新しても引き継ぎます。開発を終えたら、同じアップデータを `--reset-origins` で起動し、ストア版だけを許可する設定に戻します。接続済みの開発版を再読み込みすると、新しい許可リストが適用されます。
 
 ## Velopack で梱包する
 

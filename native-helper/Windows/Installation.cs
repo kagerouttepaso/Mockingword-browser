@@ -10,13 +10,16 @@ internal static class Installation
 {
     internal const string AppId = "MockingwordHelper";
     internal const string HostName = "com.mockingword.helper";
-    internal const string Origin = "chrome-extension://ncpkibiacmcngnnfeglekhnpbefdijmp/";
+    private const string OriginPrefix = "chrome-extension://";
+    private const int ExtensionIdLength = 32;
+    internal const string StoreOrigin = OriginPrefix + "ncpkibiacmcngnnfeglekhnpbefdijmp/";
     internal const string HostExe = "MockingwordHelper.exe";
     internal const string UpdaterExe = "MockingwordUpdater.exe";
     internal static string DataDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppId);
     internal static string InstallDirectory => Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
-    internal static string ManifestPath => Path.Combine(InstallDirectory, HostName + ".json");
+    // Velopack が更新で差し替える current の外に許可リストを保持する。
+    internal static string ManifestPath => Path.Combine(DataDirectory, HostName + ".json");
     internal static string HostPath => Path.Combine(InstallDirectory, HostExe);
     internal static string UpdaterPath => Path.Combine(InstallDirectory, UpdaterExe);
     internal static string UpdateExe => Path.Combine(Path.GetDirectoryName(InstallDirectory)!, "Update.exe");
@@ -30,11 +33,7 @@ internal static class Installation
 
     internal static bool RegistrationsMatch(string? expectedVersion = null)
     {
-        if (!File.Exists(HostPath) || !File.Exists(UpdaterPath) || !File.Exists(ManifestPath))
-            return false;
-        var manifest = JsonSerializer.Deserialize(File.ReadAllBytes(ManifestPath), InstallJson.Default.NativeManifest);
-        if (manifest is null || manifest.Name != HostName || manifest.Type != "stdio" ||
-            !SamePath(manifest.Path, HostPath) || manifest.AllowedOrigins is not [Origin])
+        if (!File.Exists(HostPath) || !File.Exists(UpdaterPath) || ReadOrigins() is null)
             return false;
         var host = FileVersionInfo.GetVersionInfo(HostPath);
         var updater = FileVersionInfo.GetVersionInfo(UpdaterPath);
@@ -49,17 +48,43 @@ internal static class Installation
         });
     }
 
-    internal static void Register()
+    internal static string? OriginForId(string id) =>
+        id.Length == ExtensionIdLength && id.All(letter => letter is >= 'a' and <= 'p') ? OriginPrefix + id + "/" : null;
+
+    private static bool ValidOrigins(string[]? origins) =>
+        origins is [StoreOrigin, ..] &&
+        origins.All(origin => origin?.Length == OriginPrefix.Length + ExtensionIdLength + 1 &&
+            origin == OriginForId(origin[OriginPrefix.Length..^1])) &&
+        origins.Distinct(StringComparer.Ordinal).Count() == origins.Length;
+
+    internal static string[]? ReadOrigins() => ReadOrigins(ManifestPath, HostPath);
+
+    internal static string[]? ReadOrigins(string manifestPath, string hostPath)
     {
-        if (!File.Exists(HostPath))
+        try
+        {
+            var manifest = JsonSerializer.Deserialize(File.ReadAllBytes(manifestPath), InstallJson.Default.NativeManifest);
+            return manifest is not null && manifest.Name == HostName && manifest.Type == "stdio" &&
+                SamePath(manifest.Path, hostPath) && ValidOrigins(manifest.AllowedOrigins)
+                ? manifest.AllowedOrigins : null;
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    internal static void Register(string[] origins)
+    {
+        if (!File.Exists(HostPath) || !ValidOrigins(origins))
             throw new IOException();
-        var manifest = new NativeManifest(HostName, "Mockingword のネイティブヘルパー", HostPath, "stdio", [Origin]);
-        WriteAtomic(ManifestPath, JsonSerializer.SerializeToUtf8Bytes(manifest, InstallJson.Default.NativeManifest));
         foreach (string browser in BrowserKeys)
         {
             using var entry = Registry.CurrentUser.CreateSubKey(Registration(browser));
             entry.SetValue(string.Empty, ManifestPath, RegistryValueKind.String);
         }
+        var manifest = new NativeManifest(HostName, "Mockingword のネイティブヘルパー", HostPath, "stdio", origins);
+        WriteAtomic(ManifestPath, JsonSerializer.SerializeToUtf8Bytes(manifest, InstallJson.Default.NativeManifest));
     }
 
     internal static void Unregister()

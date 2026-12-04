@@ -8,6 +8,7 @@
     <PublishAot Condition="'$(RuntimeIdentifier)' != ''">true</PublishAot>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Mockingword.Tests" />
     <Compile Include="../Windows/*.cs" Link="Windows/%(Filename)%(Extension)" />
     <PackageReference Include="Velopack" Version="1.2.161" />
   </ItemGroup>

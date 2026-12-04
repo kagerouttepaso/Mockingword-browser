@@ -33,7 +33,10 @@ $tagCommit = & git -C $llamaSourcePath rev-parse --short=9 "$llamaTag^{commit}"
 if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $llamaCommit) {
     throw "llama.cpp $llamaTag のソースを指定してください。"
 }
+$prevErrorAction = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 $nativeVersion = & (Join-Path $llamaDirPath 'llama-server.exe') --version 2>&1
+$ErrorActionPreference = $prevErrorAction
 if ($LASTEXITCODE -ne 0 -or ($nativeVersion -join ' ') -notmatch "build 12144, commit $llamaCommit") {
     throw "llama-server $llamaTag の Windows Vulkan ビルドを指定してください。"
 }

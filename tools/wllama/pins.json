@@ -2,13 +2,13 @@
   "schema": 1,
   "wllama": {
     "repository": "https://github.com/ngxson/wllama.git",
-    "commit": "6647c1ea3837b2f0205a300c3bf5ff644aaa06bf",
-    "version": "3.13.0",
-    "packageLockSha256": "c9b6f10a4b0fedfb77479b86ff0c89bc4cccaee04885887ceb2b334f0e823e3d"
+    "commit": "2944227fdf911c04434ee28ca5a3d406eeddea96",
+    "version": "4.0.0",
+    "packageLockSha256": "6ee008c7ad446717225811dcda0190a95a69583fcaf1ed385846e3da55843cd6"
   },
   "llamaCpp": {
     "repository": "https://github.com/ggml-org/llama.cpp.git",
-    "commit": "7d7f0287530bc8981690f361d8c1627dbae1c99a"
+    "commit": "0b51bb2fed322bc884f96f98db340e2b0f6ea176"
   },
   "platform": "linux/amd64",
   "emsdk": {

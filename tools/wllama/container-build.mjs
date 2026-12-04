@@ -75,7 +75,7 @@ await timer.phase('C++コンパイル・リンク', async () => {
 await timer.phase('WASM後処理・JS生成', async () => {
   fs.mkdirSync(`${source}/src/wasm`, { recursive: true });
   writeChanged(`${source}/src/wasm/wllama.js`, fs.readFileSync(`${build}/wllama.js`));
-  run('node', ['scripts/add_wasm_names.js', `${build}/wllama.wasm`, 'src/wasm/wllama.wasm']);
+  run('node', ['scripts/pack_wasm.js', `${build}/wllama.wasm`, 'src/wasm/wllama.wasm']);
   run('node', ['cpp/generate_glue_prototype.js']);
   run('bash', ['scripts/build_worker.sh']);
 });

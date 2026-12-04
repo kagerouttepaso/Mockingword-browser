@@ -2,11 +2,12 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 559521b..b37d156 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -114,6 +114,7 @@ set(LLAMA_SERVER_SRC llama.cpp/tools/server/server-context.cpp
+@@ -135,7 +135,8 @@ set(LLAMA_SERVER_SRC llama.cpp/tools/server/server-context.cpp
  
  set(WLLAMA_SRC ${LLAMA_COMMON_SRC} ${LLAMA_SERVER_SRC}
      cpp/wllama.cpp
 +    cpp/plamo-profile.cpp
+     cpp/wllama-patch.cpp
      cpp/glue.hpp
      llama.cpp/include/llama.h)
  
@@ -116,7 +117,7 @@ diff --git a/src/worker.ts b/src/worker.ts
 index a8ffbb9..4dde77f 100644
 --- a/src/worker.ts
 +++ b/src/worker.ts
-@@ -213,14 +213,24 @@ export class ProxyToWorker {
+@@ -297,17 +297,27 @@ export class ProxyToWorker {
      name: string,
      body: GlueMsg
    ): Promise<T> {
@@ -138,6 +139,9 @@ index a8ffbb9..4dde77f 100644
 +      encodeMs: plamoEncoded - plamoStart, rttMs: plamoReceived - plamoEncoded,
 +      glueMs: plamoEnd - plamoReceived, ms: plamoEnd - plamoStart,
 +      empty: name === 'get_result' && (!(parsedResult as any).data_json || (parsedResult as any).data_json === 'null') });
+     if (parsedResult._name === 'erro_evt') {
+       throw new WllamaError(parsedResult.message, 'inference_error');
+     }
      return parsedResult as T;
    }
  

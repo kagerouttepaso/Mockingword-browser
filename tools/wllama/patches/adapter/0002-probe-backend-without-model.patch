@@ -1,8 +1,8 @@
 diff --git a/src/wllama.ts b/src/wllama.ts
 --- a/src/wllama.ts
 +++ b/src/wllama.ts
-@@ -1192,6 +1192,37 @@ export class Wllama {
-     this.proxy = null as any;
+@@ -1541,6 +1541,37 @@ export class Wllama {
+     return { env: { WLLAMA_RPC_SERVERS: servers }, channels };
    }
  
 +  /**

@@ -60,7 +60,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
 +            context.wg_mem_limit_bytes - (key.common.has_mask && !decisions.use_sg_matrix ? sizeof(uint32_t) : 0u),
 +            decisions.q_tile, decisions.use_sg_matrix ? context.sg_mat_n : 1u,
              key.common.head_dim_qk, key.common.head_dim_v, key.common.has_mask,
-             key.common.k_direct || key.common.v_direct);
+             key.common.k_direct && key.common.v_direct);
  
 @@ -3053,7 +3055,8 @@
              key.common.v_direct     = false;
@@ -69,7 +69,7 @@ diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.c
 -                context.wg_mem_limit_bytes, decisions.q_tile, 1u, key.common.head_dim_qk, key.common.head_dim_v,
 +                context.wg_mem_limit_bytes - (key.common.has_mask ? sizeof(uint32_t) : 0u),
 +                decisions.q_tile, 1u, key.common.head_dim_qk, key.common.head_dim_v,
-                 key.common.has_mask, key.common.k_direct || key.common.v_direct);
+                 key.common.has_mask, key.common.k_direct && key.common.v_direct);
              GGML_ASSERT(max_kv_tile > 0);
          }
 @@ -3080,6 +3083,9 @@

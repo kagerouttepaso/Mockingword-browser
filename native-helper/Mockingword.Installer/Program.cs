@@ -1,0 +1,162 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Mockingword.Windows;
+using Velopack;
+using Velopack.Sources;
+
+namespace Mockingword.Installer;
+
+internal static partial class Program
+{
+    private const string ReleaseSource = "https://github.com/kagerouttepaso/Mockingword-browser";
+    private const string Title = "Mockingword の更新";
+
+    internal static int Main(string[] args)
+    {
+        using var maintenance = new Maintenance();
+        if (IsFastHook(args))
+        {
+            BuildApp(maintenance, args).Run();
+            return 0;
+        }
+
+        using var updater = Installation.CreateMutex("Updater");
+        if (!Maintenance.Take(updater, TimeSpan.Zero))
+            return 0;
+        try
+        {
+            bool restarted = false;
+            BuildApp(maintenance, args).OnRestarted(_ => restarted = true).Run();
+            var updates = new UpdateManager(new GithubSource(ReleaseSource, null, prerelease: false));
+            if (!updates.IsInstalled || updates.AppId != Installation.AppId)
+            {
+                Show("公式のインストーラーからネイティブヘルパーをインストールしてください。");
+                return 1;
+            }
+
+            if (!ResumeReception(maintenance, updates.CurrentVersion?.ToString()))
+            {
+                Show("ネイティブヘルパーの保守処理が完了していません。保守処理が終了しても開けない場合は、公式のインストーラーを再実行してください。");
+                return 1;
+            }
+            if (restarted)
+            {
+                Show($"ネイティブヘルパーを {updates.CurrentVersion} に更新しました。");
+                return 0;
+            }
+
+            var available = updates.CheckForUpdates();
+            if (available is null)
+            {
+                Show("利用できる更新はありません。");
+                return 0;
+            }
+
+            var target = available.TargetFullRelease;
+            if (target.PackageId != Installation.AppId || target.Version.IsPrerelease)
+                throw new InvalidOperationException();
+            string version = target.Version.ToString();
+            if (!Confirm($"ネイティブヘルパーを {version} に更新しますか？\n更新中の翻訳はブラウザー内で続きます。"))
+                return 0;
+
+            // ダウンロード済みの場合も、固定配布元が提示した更新と照合してから適用する。
+            updates.DownloadUpdates(available);
+            var hosts = maintenance.Locked(() =>
+            {
+                if (maintenance.State() is not null)
+                    throw new InvalidOperationException();
+                maintenance.SetState(Maintenance.BeforeHandoff, version);
+                return maintenance.LiveHosts();
+            });
+            try { WaitForHosts(hosts); }
+            finally { foreach (var host in hosts) host.Dispose(); }
+
+            maintenance.Locked(() =>
+            {
+                if (maintenance.State() is not { Phase: Maintenance.BeforeHandoff, Version: var pending } ||
+                    pending != version)
+                    throw new InvalidOperationException();
+                maintenance.SetState(Maintenance.HandedOff, version);
+                return true;
+            });
+            updates.WaitExitThenApplyUpdates(target, silent: false, restart: true);
+            return 0;
+        }
+        catch
+        {
+            Show("更新を完了できませんでした。公式の配布ページから最新版を確認してください。");
+            return 1;
+        }
+        finally { updater.ReleaseMutex(); }
+    }
+
+    private static bool IsFastHook(string[] args) => args.Length >= 2 &&
+        args[0].ToLowerInvariant() is "--veloapp-install" or "--veloapp-updated" or "--veloapp-obsolete" or
+            "--veloapp-uninstall" or "--squirrel-install" or "--squirrel-updated" or "--squirrel-obsolete" or
+            "--squirrel-uninstall";
+
+    private static VelopackApp BuildApp(Maintenance maintenance, string[] args) =>
+        VelopackApp.Build().SetArgs(args).SetAutoApplyOnStartup(false)
+            .OnAfterInstallFastCallback(_ => maintenance.Locked(() =>
+            {
+                Installation.Register();
+                maintenance.ClearState();
+                return true;
+            }))
+            .OnAfterUpdateFastCallback(_ => maintenance.Locked(() =>
+            {
+                Installation.Register();
+                return true;
+            }))
+            .OnBeforeUninstallFastCallback(_ => maintenance.Locked(() =>
+            {
+                // アンインストーラーのプロセス停止後に起動したホストにも状態を通知する。
+                maintenance.SetState(Maintenance.Uninstalling);
+                Installation.Unregister();
+                return true;
+            }));
+
+    private static bool ResumeReception(Maintenance maintenance, string? installedVersion)
+    {
+        var timer = Stopwatch.StartNew();
+        while (true)
+        {
+            var result = maintenance.Locked(() =>
+            {
+                var state = maintenance.State();
+                if (state is null)
+                    return (Ready: true, Wait: false);
+                if (Maintenance.HasMaintenanceProcess())
+                    return (Ready: false, Wait: true);
+                if ((state.Phase == Maintenance.BeforeHandoff ||
+                     state.Phase == Maintenance.HandedOff && state.Version == installedVersion) &&
+                    Installation.RegistrationsMatch(installedVersion))
+                {
+                    maintenance.ClearState();
+                    return (Ready: true, Wait: false);
+                }
+                return (Ready: false, Wait: false);
+            });
+            if (!result.Wait || timer.Elapsed >= TimeSpan.FromSeconds(10))
+                return result.Ready;
+            Thread.Sleep(100);
+        }
+    }
+
+    private static void WaitForHosts(List<Process> hosts)
+    {
+        var timer = Stopwatch.StartNew();
+        foreach (var host in hosts)
+        {
+            int remaining = Math.Max(0, 5000 - (int)timer.ElapsedMilliseconds);
+            if (!host.WaitForExit(remaining))
+                throw new TimeoutException();
+        }
+    }
+
+    private static void Show(string text) => MessageBox(0, text, Title, 0x40);
+    private static bool Confirm(string text) => MessageBox(0, text, Title, 0x124) == 6;
+
+    [LibraryImport("user32", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int MessageBox(nint window, string text, string caption, uint flags);
+}

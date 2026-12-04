@@ -1,5 +1,5 @@
 import { createNativeEngine, NativeError, parseHello } from '../core/native.js';
-import { configureNative, nativeModelFiles, releaseBrowser } from '../core/engine.js';
+import { configureNative, nativeModelFiles, withBrowserReleased } from '../core/engine.js';
 import { NATIVE_PERMISSION } from '../shared/native-settings.js';
 import { openNativeConnection } from './native-connection.js';
 import { checkNativeUpdate, nativeUpdateStatus } from './native-updates.js';
@@ -25,6 +25,7 @@ const reasons = {
 let connection;
 let connecting;
 let users = 0;
+let generating = 0;
 let revision = 0;
 let platform;
 let state = {};
@@ -91,7 +92,7 @@ async function connect() {
       throw error;
     }
     state = { phase: 'connected', helperVersion: current.hello.helperVersion,
-      gpuName: current.hello.gpuName, updater: current.hello.capabilities.has('update.open') };
+      updater: current.hello.capabilities.has('update.open') };
     void checkNativeUpdate().catch(() => {});
     return current;
   })().finally(() => (connecting = null));
@@ -108,10 +109,14 @@ function markLoad() {
 }
 
 const generate = createNativeEngine({
-  connect, files: nativeModelFiles, beforePrepare: releaseBrowser,
+  connect, files: nativeModelFiles,
+  withBrowserReleased: (signal, prepare) => withBrowserReleased(signal, () => {
+    state = { ...state, phase: 'preparing', runtime: null, progress: null };
+    return prepare();
+  }),
   report: (progress) => { state = { ...state, phase: 'preparing', progress }; },
   prepared: (runtime) => {
-    state = { ...state, phase: 'connected', runtime, progress: null, gpuName: runtime.gpuName ?? state.gpuName };
+    state = { ...state, phase: 'connected', runtime, progress: null };
   },
 });
 
@@ -128,6 +133,7 @@ export function setUpNative() {
     },
     async complete(options, signal, partial) {
       users++;
+      generating++;
       markLoad();
       try {
         const result = await generate(options, signal, partial);
@@ -144,6 +150,7 @@ export function setUpNative() {
         }
         throw error;
       } finally {
+        generating--;
         if (--users === 0) {
           state = { ...state, phase: connection?.hello ? 'connected' : state.phase, progress: null };
           void (connecting ?? Promise.resolve()).then(closeWhenIdle, () => {});
@@ -163,7 +170,9 @@ export function setUpNative() {
   });
 }
 
-export function nativeLoaded() { return !!state.runtime || users > 0; }
+export function nativeModelStatus() {
+  return { nativeRuntime: state.runtime ?? null, nativeLoading: generating > 0 && !state.runtime };
+}
 
 export async function nativeStatus() {
   const enabled = (await settings()).nativeHelper;
@@ -171,6 +180,7 @@ export async function nativeStatus() {
   return {
     ok: true, windows: await platform, enabled, authorized,
     ...state,
+    gpuName: state.runtime?.gpuName,
     update: enabled && authorized ? await nativeUpdateStatus(state.helperVersion) : null,
   };
 }

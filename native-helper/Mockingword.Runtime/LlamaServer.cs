@@ -18,7 +18,7 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
     public async Task<IInferenceServer> StartAsync(RuntimeSettings settings, string modelPath,
         CancellationToken cancellation)
     {
-        string device = await FindDeviceAsync(cancellation);
+        var (device, gpuName) = await FindDeviceAsync(cancellation);
         using var identity = WindowsIdentity.GetCurrent();
         var user = identity.User ?? throw new RuntimeExitedException();
         var security = new FileSecurity();
@@ -52,7 +52,7 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
                 using var stop = cancellation.Register(child.Stop);
                 var state = new StartupLog(device);
                 var logs = ReadLinesAsync(child.Output, state.Observe);
-                var server = new LlamaServer(child, logs, port, key, owner, settings.SlotCount);
+                var server = new LlamaServer(child, logs, port, key, owner, settings.SlotCount, gpuName);
                 bool ready = false;
                 try
                 {
@@ -95,16 +95,14 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
         finally { if (!keyRemoved) keyFile.Delete(); }
     }
 
-    private async Task<string> FindDeviceAsync(CancellationToken cancellation)
+    private async Task<(string Id, string Name)> FindDeviceAsync(CancellationToken cancellation)
     {
         await using var child = launcher.Start(executable, ["--list-devices"]);
         using var stop = cancellation.Register(child.Stop);
-        string? device = null;
+        (string Id, string Name)? device = null;
         await ReadLinesAsync(child.Output, line =>
         {
-            var match = VulkanLine().Match(line);
-            if (match.Success)
-                device ??= match.Groups[1].Value;
+            device ??= ParseVulkanDevice(line);
         }).WaitAsync(cancellation);
         await child.Exited.WaitAsync(cancellation);
         return device ?? throw new RuntimeExitedException();
@@ -125,7 +123,13 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
             consume(line);
     }
 
-    [GeneratedRegex(@"^\s+(Vulkan[0-9]+): ", RegexOptions.CultureInvariant)]
+    internal static (string Id, string Name)? ParseVulkanDevice(string line)
+    {
+        var match = VulkanLine().Match(line);
+        return match.Success ? (match.Groups[1].Value, match.Groups[2].Value) : null;
+    }
+
+    [GeneratedRegex(@"^\s+(Vulkan[0-9]+): (.+) \([0-9]+ MiB, [0-9]+ MiB free\)$", RegexOptions.CultureInvariant)]
     private static partial Regex VulkanLine();
     [GeneratedRegex(@"offloaded [1-9][0-9]*/[1-9][0-9]* layers to GPU", RegexOptions.CultureInvariant)]
     private static partial Regex OffloadedLayers();
@@ -166,11 +170,14 @@ internal sealed class LlamaServer : IInferenceServer
     private readonly HttpClient generations;
     private readonly HttpClient control;
     public Task Exited => child.Exited;
+    public string? GpuName { get; }
 
-    public LlamaServer(IChildProcess child, Task logs, int port, string key, ILoopbackOwner owner, int slots)
+    public LlamaServer(IChildProcess child, Task logs, int port, string key, ILoopbackOwner owner, int slots,
+        string? gpuName = null)
     {
         this.child = child;
         this.logs = logs;
+        GpuName = gpuName;
         control = CreateClient(slots + 1);
         generations = CreateClient(slots);
 

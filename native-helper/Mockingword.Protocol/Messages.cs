@@ -32,8 +32,9 @@ public sealed record ModelState(string State,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? UploadId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? NextOffset = null);
 public sealed record OffsetData(long NextOffset);
-public sealed record ProgressData(long Loaded, long Total);
-public sealed record RuntimeData(string RuntimeId, int Parallel, long LoadMs);
+public sealed record ProgressData(long Loaded, long Total, string Stage);
+public sealed record RuntimeData(string RuntimeId, int Parallel, long LoadMs,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? GpuName);
 public sealed record DeltaData(int Seq, string Text, int? CompletionTokens);
 public sealed record CompletionData(int? PromptTokens, int? CompletionTokens, long GenMs);
 

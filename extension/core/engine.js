@@ -13,11 +13,12 @@ const deletions = new Set();
 const generations = new Set();
 const controllers = new Map();
 let closing;
+let browserRelease;
 let copyCount = 0;
 
 export function configureNative(engine) { native = engine; }
 
-export async function releaseBrowser(signal) {
+async function releaseBrowser(signal) {
   signal.throwIfAborted();
   while (browserWork.size) {
     let abort;
@@ -33,6 +34,20 @@ export async function releaseBrowser(signal) {
     }
   }
   await closeOffscreen();
+}
+
+export async function withBrowserReleased(signal, prepare) {
+  const previous = browserRelease;
+  const task = Promise.resolve(previous).then(async () => {
+    await releaseBrowser(signal);
+    return prepare();
+  });
+  const barrier = browserRelease = task.catch(() => {});
+  try {
+    return await task;
+  } finally {
+    if (browserRelease === barrier) browserRelease = undefined;
+  }
 }
 
 export async function modelFiles() {
@@ -62,7 +77,9 @@ export const nativeModelFiles = {
   },
 };
 
-function trackBrowser(task) {
+async function trackBrowser(run) {
+  while (browserRelease) await browserRelease;
+  const task = run();
   browserWork.add(task);
   const remove = () => browserWork.delete(task);
   task.then(remove, remove);
@@ -70,7 +87,7 @@ function trackBrowser(task) {
 }
 
 function modelOperation(message) {
-  return trackBrowser(ensureOffscreen().then(() => send(message)));
+  return trackBrowser(() => ensureOffscreen().then(() => send(message)));
 }
 /** 古くなって取り消したリクエスト。ページへは失敗ではなく「取り消し済み」と返す。 */
 export class CancelledError extends Error {}
@@ -238,7 +255,10 @@ async function completeOnce(text, options) {
       if (!group.size) controllers.delete(options.requestId);
     }
   } else {
-    r = await trackBrowser(ensureOffscreen().then(() => send(message)));
+    r = await trackBrowser(() => {
+      throwIfCancelled(options.requestId);
+      return ensureOffscreen().then(() => send(message));
+    });
   }
   throwIfCancelled(options.requestId);
   if (r?.cancelled) throw new CancelledError();

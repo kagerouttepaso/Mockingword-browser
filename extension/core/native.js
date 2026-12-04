@@ -30,9 +30,16 @@ export function parseHello(data) {
 
 function progressFor(model, report) {
   let loaded = -1;
+  let downloading = false;
   return (type, data) => {
     if (type !== 'progress' || !Number.isSafeInteger(data.loaded) || data.loaded < 0
-        || data.loaded > model.size || data.total !== model.size) return false;
+        || data.loaded > model.size || data.total !== model.size
+        || ![undefined, 'verify', 'download'].includes(data.stage)) return false;
+    if (downloading && data.stage !== 'download') return null;
+    if (!downloading && data.stage === 'download') {
+      downloading = true;
+      loaded = -1;
+    }
     if (data.loaded <= loaded) return null;
     loaded = data.loaded;
     report(data);
@@ -67,7 +74,7 @@ export async function copyModel(request, model, read, report, signal) {
       const { nextOffset } = await send('model.upload.chunk', { uploadId, offset, bytes: chunk.bytes });
       if (nextOffset !== offset + size) throw new NativeError('invalid_response');
       offset = nextOffset;
-      report({ loaded: offset, total: model.size });
+      report({ stage: 'upload', loaded: offset, total: model.size });
     }
     requireReady(await send('model.upload.end', { uploadId }));
   } catch (e) {
@@ -103,11 +110,11 @@ function completionParams(options, runtimeId) {
   };
 }
 
-export function createNativeEngine({ connect, files, beforePrepare, report, prepared }) {
+export function createNativeEngine({ connect, files, withBrowserReleased, report, prepared }) {
   const runtimes = new WeakMap();
   let preparation = Promise.resolve();
 
-  function runtime(connection, options, signal) {
+  async function runtime(connection, options, signal) {
     const parallel = Math.min(options.parallel, connection.hello.maxParallel);
     const key = JSON.stringify([options.model, parallel, options.ubatch]);
     let entry = runtimes.get(connection);
@@ -125,12 +132,14 @@ export function createNativeEngine({ connect, files, beforePrepare, report, prep
         if (!model) throw new NativeError('model_unavailable');
         const notify = (progress) => report({ model: model.name, ...progress });
         await ensureModel(connection, model, files, notify, preparing);
-        await beforePrepare(preparing);
-        preparing.throwIfAborted();
-        const data = await connection.request('runtime.prepare', { sha256: model.sha256, parallel, ubatch: options.ubatch },
-          { signal: preparing, total: 125_000, silence: 125_000 });
+        const data = await withBrowserReleased(preparing, () => {
+          preparing.throwIfAborted();
+          return connection.request('runtime.prepare', { sha256: model.sha256, parallel, ubatch: options.ubatch },
+            { signal: preparing, total: 125_000, silence: 125_000 });
+        });
         if (typeof data.runtimeId !== 'string' || !data.runtimeId || data.parallel !== parallel
-            || !Number.isFinite(data.loadMs) || data.loadMs < 0) {
+            || !Number.isFinite(data.loadMs) || data.loadMs < 0
+            || (data.gpuName !== undefined && typeof data.gpuName !== 'string')) {
           const error = new NativeError('invalid_response');
           connection.close(error);
           throw error;
@@ -138,7 +147,7 @@ export function createNativeEngine({ connect, files, beforePrepare, report, prep
         current.slots = createSlots(parallel + 1);
         current.ready = true;
         prepared({ ...data, model: model.name, ubatch: options.ubatch });
-        return { ...data, slots: current.slots };
+        return { runtimeId: data.runtimeId, slots: current.slots };
       });
       current.job = job;
       preparation = job.catch(() => {});
@@ -147,10 +156,14 @@ export function createNativeEngine({ connect, files, beforePrepare, report, prep
       });
       runtimes.set(connection, current);
     }
+    const waitStarted = entry.ready ? null : performance.now();
     entry.users++;
-    return waitFor(entry.job, signal).finally(() => {
+    try {
+      const loaded = await waitFor(entry.job, signal);
+      return { ...loaded, loadMs: waitStarted === null ? 0 : Math.round(performance.now() - waitStarted) };
+    } finally {
       if (--entry.users === 0 && !entry.ready) entry.controller.abort();
-    });
+    }
   }
 
   return async function completeNative(options, signal, partial) {

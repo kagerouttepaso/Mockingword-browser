@@ -37,14 +37,14 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
         }
     }
 
-    public async Task<bool> EnsureAsync(ModelSpec model, bool download, Action<long, long> progress,
+    public async Task<bool> EnsureAsync(ModelSpec model, bool download, Action<string, long, long> progress,
         CancellationToken cancellation)
     {
         if (!ModelSource.Accepts(model))
             throw new ModelException();
         using var deadline = new ModelDeadline(clock, cancellation);
         using var owner = await LockAsync(model.Sha256, deadline.Token);
-        if (await VerifyAsync(model, deadline, progress))
+        if (await VerifyAsync(model, deadline, (done, total) => progress("verify", done, total)))
             return true;
         if (!download)
             return false;
@@ -59,7 +59,8 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using (var file = files.OpenPart(part))
             {
-                long size = await CopyAsync(content, file, hash, model.Size, deadline, progress);
+                long size = await CopyAsync(content, file, hash, model.Size, deadline,
+                    (done, total) => progress("download", done, total));
                 Check(model, size, hash);
                 await files.FlushToDiskAsync(file, deadline.Token);
             }
@@ -72,7 +73,7 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
         }
     }
 
-    public async Task<UploadStart> BeginAsync(ModelSpec model, Action<long, long> progress,
+    public async Task<UploadStart> BeginAsync(ModelSpec model, Action<string, long, long> progress,
         TimeSpan elapsed, CancellationToken cancellation)
     {
         if (!ModelSource.Accepts(model))
@@ -88,7 +89,7 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
             void Report(long done, long total)
             {
                 life.Progress();
-                progress(done, total);
+                progress("verify", done, total);
             }
             if (await VerifyAsync(model, inspection, Report))
                 return new(null);
@@ -96,12 +97,12 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
 
             string id = Guid.NewGuid().ToString("N");
             string part = PartPath(model.Sha256);
-            upload = new Upload(model, id, part, owner, files.OpenPart(part), life);
+            upload = new Upload(model, id, part, owner, files.OpenPart(part), life, AbortUploadAsync);
             upload.Gate.Wait();
             try
             {
                 uploads[id] = upload;
-                upload.Expiration = life.Token.Register(() => _ = Task.Run(() => AbortAsync(id)));
+                upload.Expiration = life.Token.Register(() => _ = AbortAsync(id));
             }
             finally { upload.Gate.Release(); }
             return new(id);
@@ -164,10 +165,11 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
         }
     }
 
-    public async Task AbortAsync(string id)
+    public Task AbortAsync(string id) =>
+        uploads.TryGetValue(id, out var upload) ? upload.AbortTask.Value : Task.CompletedTask;
+
+    private async Task AbortUploadAsync(Upload upload)
     {
-        if (!uploads.TryGetValue(id, out var upload))
-            return;
         upload.Abort();
         await upload.Gate.WaitAsync();
         try { Close(upload); }
@@ -194,10 +196,11 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
         }
     }
 
-    public async Task DeleteAsync(string hash, CancellationToken cancellation)
+    public async Task DeleteAsync(string hash, Func<CancellationToken, Task> release, CancellationToken cancellation)
     {
         using var deadline = new ModelDeadline(clock, cancellation);
         using var owner = await LockAsync(hash, deadline.Token);
+        await release(deadline.Token);
         // 読み込み中の別プロセスが共有削除を許していなければ、解放まで待つ。
         while (true)
         {
@@ -339,7 +342,8 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
     {
         private readonly CancellationTokenSource abort;
 
-        public Upload(ModelSpec model, string id, string part, IDisposable owner, Stream file, ModelDeadline life)
+        public Upload(ModelSpec model, string id, string part, IDisposable owner, Stream file, ModelDeadline life,
+            Func<Upload, Task> cleanup)
         {
             File = file;
             abort = CancellationTokenSource.CreateLinkedTokenSource(life.Token);
@@ -349,6 +353,7 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
             Part = part;
             Owner = owner;
             Life = life;
+            AbortTask = new(() => Task.Run(() => cleanup(this)));
         }
 
         public ModelSpec Model { get; }
@@ -356,6 +361,7 @@ public sealed class ModelStore(string directory, HttpClient http, TimeProvider? 
         public string Part { get; }
         public IDisposable Owner { get; }
         public ModelDeadline Life { get; }
+        public Lazy<Task> AbortTask { get; }
         public CancellationToken Token { get; }
         public Stream File { get; }
         public IncrementalHash Hash { get; } = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);

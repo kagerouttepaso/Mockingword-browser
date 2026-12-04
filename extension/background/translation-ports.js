@@ -5,6 +5,11 @@ const active = new Map();
 
 function stop(entry) {
   entry.cancelled = true;
+  if (!entry.finished) {
+    entry.result = { ok: false, cancelled: true };
+    entry.finished = true;
+    for (const send of entry.listeners) send(entry.result);
+  }
   return cancel(entry.key).catch(() => {});
 }
 
@@ -23,7 +28,7 @@ export function listenForTranslations(run) {
       entry.listeners.delete(send);
       if (entry.listeners.size === 0) {
         if (!entry.finished) void stop(entry);
-        if (entry.finished) active.delete(entry.operationKey);
+        if (entry.settled) active.delete(entry.operationKey);
       }
     });
     port.onMessage.addListener((message) => {
@@ -74,17 +79,12 @@ export function listenForTranslations(run) {
       entry.result = result;
       publish(result);
     }
-    if (active.get(entry.operationKey) === entry && entry.listeners.size === 0) active.delete(entry.operationKey);
+    entry.settled = true;
+    if (entry.listeners.size === 0) active.delete(entry.operationKey);
   }
 }
 
 export async function unloadTranslations() {
-  await Promise.all([...active.values()].filter((entry) => !entry.finished).map(async (entry) => {
-    const stopped = stop(entry);
-    entry.finished = true;
-    entry.result = { ok: false, cancelled: true };
-    for (const send of entry.listeners) send(entry.result);
-    await stopped;
-  }));
+  await Promise.all([...active.values()].filter((entry) => !entry.finished).map(stop));
   await unload({ immediate: true });
 }

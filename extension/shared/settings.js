@@ -66,6 +66,12 @@ export function fillTargets(select, list = TARGETS) {
 
 /** モデルの状態を短い文にする（ボタンのメニュー・設定画面で使う）。 */
 export function describeStatus(s) {
+  const native = s?.nativeRuntime;
+  if (native) {
+    const gpu = native.gpuName ? `・GPU：${native.gpuName}` : '';
+    return `${native.model} を読み込み済み（ネイティブ${gpu}・同時${native.parallel}件）`;
+  }
+  if (s?.nativeLoading) return 'ネイティブヘルパーでモデルを準備しています';
   if (s?.loading) return `${s.loading} を読み込み中です`;
   if (!s?.loaded) return 'モデルは読み込んでいません（訳すときに読み込みます）';
   const how = s.device === 'cpu' ? `CPU・${s.threads}スレッド` : `GPU${s.adapter ? `：${s.adapter}` : ''}・同時${s.parallel}件・ubatch ${s.ubatch}`;
@@ -75,4 +81,8 @@ export function describeStatus(s) {
     text += left > 0 ? `。あと約${left}分使わなければ解放します` : '。まもなく解放します';
   }
   return text;
+}
+
+export function canUnloadModel(status) {
+  return !!(status?.nativeRuntime || status?.nativeLoading || status?.loaded || status?.loading);
 }

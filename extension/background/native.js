@@ -11,6 +11,7 @@ const CONNECTION_FAILURES = new Set(['timeout', 'disconnected', 'invalid_respons
 const reasons = {
   disconnected: 'ネイティブヘルパーに接続できませんでした。',
   disabled: 'ネイティブ実行の許可がありません。',
+  reload_required: '権限を反映するには拡張機能の再読み込みが必要です。',
   timeout: 'ネイティブヘルパーから期限内に応答がありませんでした。',
   start_timeout: 'ネイティブヘルパーが期限内にモデルを読み込めませんでした。',
   invalid_hello: 'ネイティブヘルパーのプロトコルに対応していません。',
@@ -68,6 +69,9 @@ async function connect() {
     const { idleMinutes } = await settings();
     if (generation !== revision) throw new NativeError('disabled');
     let port;
+    if (typeof chrome.runtime.connectNative !== 'function') {
+      throw new NativeError('reload_required');
+    }
     try {
       port = chrome.runtime.connectNative(HOST);
     } catch {
@@ -177,11 +181,12 @@ export function nativeModelStatus() {
 export async function nativeStatus() {
   const enabled = (await settings()).nativeHelper;
   const authorized = await permission();
+  const reloadRequired = enabled && authorized && typeof chrome.runtime.connectNative !== 'function';
   return {
-    ok: true, windows: await platform, enabled, authorized,
+    ok: true, windows: await platform, enabled, authorized, reloadRequired,
     ...state,
     gpuName: state.runtime?.gpuName,
-    update: enabled && authorized ? await nativeUpdateStatus(state.helperVersion) : null,
+    update: enabled && authorized && !reloadRequired ? await nativeUpdateStatus(state.helperVersion) : null,
   };
 }
 

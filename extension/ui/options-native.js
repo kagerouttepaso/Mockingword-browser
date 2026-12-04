@@ -10,6 +10,7 @@ const capacity = (bytes) => bytes >= 1e9 ? number.format(bytes / 1e9) + ' GB'
 
 export function initNativeOptions() {
   const toggle = $('nativeHelper');
+  const reload = $('native-reload');
   const check = $('native-check');
   const update = $('native-update');
   const notice = $('native-notice');
@@ -22,7 +23,9 @@ export function initNativeOptions() {
     if (sequence !== refresh || !result?.ok) return;
     $('native-section').hidden = !result.windows;
     toggle.checked = result.enabled && result.authorized;
-    check.disabled = !toggle.checked || busy;
+    reload.hidden = !result.reloadRequired;
+    reload.disabled = busy;
+    check.disabled = !toggle.checked || result.reloadRequired || busy;
     const phases = {
       idle: result.helperVersion ? '接続確認済み（待機中）' : '接続を確認できます',
       connecting: '接続しています…',
@@ -32,6 +35,7 @@ export function initNativeOptions() {
     };
     $('native-state').textContent = !result.enabled ? 'オフ（ブラウザー内で翻訳）'
       : !result.authorized ? '権限がありません（ブラウザー内で翻訳）'
+      : result.reloadRequired ? '権限の反映待ち（再読み込みが必要です）'
       : phases[result.phase] ?? phases.idle;
     $('native-detail').textContent = toggle.checked
       ? [result.helperVersion && 'バージョン ' + result.helperVersion, result.gpuName && 'GPU ' + result.gpuName].filter(Boolean).join(' · ')
@@ -82,6 +86,7 @@ export function initNativeOptions() {
       await chrome.permissions.remove(NATIVE_PERMISSION);
     }
   });
+  reload.onclick = () => chrome.runtime.reload();
   check.onclick = () => act(async () => {
     const result = await send(MSG.NATIVE_CHECK);
     await render(result);

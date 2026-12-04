@@ -24,7 +24,7 @@ internal static class Installation
 
     private static readonly string[] BrowserKeys =
     [
-        @"Software\Google\Chrome", @"Software\BraveSoftware\Brave-Browser", @"Software\Microsoft\Edge"
+        @"Software\Google\Chrome", @"Software\Chromium", @"Software\BraveSoftware\Brave-Browser", @"Software\Microsoft\Edge"
     ];
     private static string Registration(string browser) => browser + @"\NativeMessagingHosts\" + HostName;
 

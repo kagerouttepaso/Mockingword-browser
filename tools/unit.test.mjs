@@ -260,6 +260,65 @@ test('translateBatch：モデルが1段落を複数行に分けて返しても�
   ]);
 });
 
+test('自動調整の16本は同じバッチ数で比較し、実際に16本で読み込めたときだけ採用する', async (t) => {
+  let now = 0;
+  let loaded;
+  let saved;
+  let times;
+  let degrade;
+  let prompts;
+  t.mock.method(performance, 'now', () => now);
+  const previousChrome = globalThis.chrome;
+  t.after(() => (globalThis.chrome = previousChrome));
+  globalThis.chrome = {
+    offscreen: { hasDocument: async () => true, closeDocument: async () => {} },
+    storage: {
+      sync: { get: async () => ({}) },
+      local: { set: async (value) => (saved = value) },
+      onChanged: { addListener() {} },
+    },
+    runtime: {
+      async sendMessage(m) {
+        if (m.type === MSG.MODEL_STATUS) return { ok: true, device: 'gpu', parallel: loaded };
+        if (m.type !== MSG.COMPLETE) return;
+        assert.ok(!m.pageBatch);
+        loaded = degrade && m.parallel === 16 ? 4 : m.parallel;
+        if (m.lines > 1) {
+          assert.equal(m.noCache, true);
+          if (!prompts.has(m.parallel)) prompts.set(m.parallel, []);
+          prompts.get(m.parallel).push(m.prompt);
+        }
+        now += times[m.parallel] ?? 12;
+        return { ok: true, text: '訳文。', tokens: 5 };
+      },
+    },
+  };
+  const { autoTune } = await import('../extension/background/tune.js');
+  const options = { model: 'unit-test', device: 'auto', parallel: 8, ubatch: 512, form: 'polite' };
+  for (const { fastest, count, oom } of [
+    { fastest: 8, count: 32, oom: false },
+    { fastest: 6, count: 48, oom: false },
+    { fastest: 8, count: 32, oom: true },
+  ]) {
+    times = { [fastest]: 7, 16: 5 };
+    degrade = oom;
+    prompts = new Map();
+    const { result } = await autoTune(options);
+    const row = result.rows.find((r) => r.parallel === 16);
+    assert.equal(row.batches, count);
+    assert.equal(result.chosen.parallel, oom ? fastest : 16);
+    assert.equal(saved.parallel, result.chosen.parallel);
+    if (oom) {
+      assert.match(row.error, /同時4件/);
+      assert.equal(prompts.has(16), false, '同時実行数が下がった候補を計測しない');
+    } else {
+      assert.equal(result.rows.find((r) => r.parallel === fastest).batches, count);
+      assert.deepEqual(prompts.get(fastest).slice(-3 * count), prompts.get(16).slice(-3 * count));
+      assert.equal(new Set(prompts.get(16).slice(-count)).size, count);
+    }
+  }
+});
+
 // ---- 段落のマーカーの文法（shared/markup.js）：壊れると、訳文から太字・リンク・コード・改行が黙って消える、原文のまま写される ----
 const open = (id) => ({ type: 'open', id });
 const close = (id) => ({ type: 'close', id });

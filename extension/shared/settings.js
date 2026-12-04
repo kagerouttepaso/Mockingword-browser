@@ -22,7 +22,7 @@ export const DEFAULT_PARALLEL = 8;
 /**
  * chrome.storage.local に置く、PCの性能に合わせる設定（同期しない。検証環境Bの内蔵GPUと検証環境Aの単体GPUで合う値が違うため）。
  * device：'auto'（WebGPU が使えれば GPU、読み込めなければ CPU）・'gpu'・'cpu'。threads：CPU のスレッド数（0 は自動＝論理コアの半分）。
- * parallel：ページの翻訳で同時に送るバッチの数。モデルはこれより1本多く同時に計算できるように読み込み、1本を選択範囲・テキスト翻訳に空ける。
+ * parallel：ページの翻訳で同時に計算する上限。モデルはこれより1本多く同時に計算できるように読み込み、1本を選択範囲・テキスト翻訳に空ける。
  * ubatch：原文を読み込むときに GPU へ一度に渡すトークン数（llama.cpp の n_ubatch）。大きいほど GPU を使い切れるが、メモリーを多く使う。
  */
 export const LOCAL_DEFAULTS = { device: 'auto', threads: 0, parallel: DEFAULT_PARALLEL, ubatch: 512 };
@@ -30,10 +30,10 @@ export const LOCAL_DEFAULTS = { device: 'auto', threads: 0, parallel: DEFAULT_PA
 /**
  * 調整の選択肢。設定画面と、読み込むときの値の点検で使う。
  * 16本は GPU に余裕のあるPC向け（検証環境Aの RTX 4060 の実際のページで全体 -16%、最初の行 約+70ms。2026-11-11）。
- * 最初の行が遅れるので、「このPCに合わせる」の自動の候補には入れず（AUTO_PARALLEL_MAX）、作者が選ぶ。
+ * 「このPCに合わせる」では、16本を通常の候補から選んだ設定と、両方の同時実行数で割り切れるバッチ数で比べる。
  */
 export const PARALLEL_CHOICES = [1, 2, 3, 4, 6, 8, 16];
-export const AUTO_PARALLEL_MAX = 8;
+export const AUTO_PARALLEL_MAX = 16;
 export const UBATCH_CHOICES = [128, 256, 512, 1024, 2048];
 
 /** 保存された値を、選択肢の中の数にそろえる（古い値や手で入れた値で読み込みに失敗しないように）。 */

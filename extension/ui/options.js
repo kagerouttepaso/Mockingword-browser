@@ -76,7 +76,8 @@ function showRows(rows, best, mark) {
     const isBest = mark && !r.error && (!best || (r.parallel === best.parallel && r.ubatch === best.ubatch && (best.threads == null || r.threads === best.threads)));
     if (isBest) tr.className = 'best';
     tr.insertCell().textContent = r.label;
-    tr.insertCell().textContent = r.error ? '読み込めず' : `${(r.ms / 1000).toFixed(2)}秒${r.spread != null ? `（±${Math.round((r.spread * 100) / 2)}%）` : ''}`;
+    const time = r.error ? '読み込めず' : `${(r.ms / 1000).toFixed(2)}秒${r.spread != null ? `（±${Math.round((r.spread * 100) / 2)}%）` : ''}`;
+    tr.insertCell().textContent = !r.error && r.batches ? `${time} / ${r.batches}バッチ` : time;
     tr.insertCell().textContent = r.error || r.firstMs == null ? '' : `${(r.firstMs / 1000).toFixed(2)}秒`;
     tr.insertCell().textContent = r.error ? r.error.slice(0, 60) : `${r.tps} トークン/秒`;
     tr.insertCell().textContent = isBest ? mark : '';

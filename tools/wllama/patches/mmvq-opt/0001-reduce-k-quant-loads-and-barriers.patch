@@ -1,0 +1,298 @@
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+--- a/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
++++ b/llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu-shader-lib.hpp
+@@ -2349,6 +2349,11 @@
+         if (key.vectorized) {
+             variant += "_vectorized";
+         }
++        if (key.use_mmvq && (key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K) &&
++            context.supports_subgroups && context.min_subgroup_size > 0) {
++            const uint32_t max_subgroups = (wg_size + context.min_subgroup_size - 1u) / context.min_subgroup_size;
++            defines.push_back("MMVQ_MAX_SUBGROUPS=" + std::to_string(max_subgroups) + "u");
++        }
+         if (key.use_mmvq && key.num_cols > GGML_WEBGPU_MUL_MAT_VEC_MAX_ROWS) {
+             variant += "_cols" + std::to_string(key.num_cols);
+         }
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl
+@@ -12,7 +12,9 @@
+ #define SRC1 merged_src
+ #endif
+ 
++#if !defined(MMVQ) || !defined(MUL_ACC_Q4_K)
+ #define DECLARE_BYTE_LOADERS_SRC0
++#endif
+ #include "common_decls.tmpl"
+ 
+ #ifdef MMVQ
+@@ -57,11 +59,19 @@
+ // "mul_mat_vec_acc.tmpl" requires params.k, params.m, params.stride_01
+ @group(0) @binding(DST_BINDING + 1) var<uniform> params: MulMatParams;
+ 
+-// Flattened as [row][thread] to keep each row's reduction contiguous in memory.
+-var<workgroup> partial_sums: array<f32, OUTPUTS_PER_WG * WG_SIZE>;
++#ifdef MMVQ_MAX_SUBGROUPS
++#define REDUCTION_COLS NUM_COLS
++#define PARTIAL_STRIDE MMVQ_MAX_SUBGROUPS
++#else
++#define REDUCTION_COLS 1
++#define PARTIAL_STRIDE WG_SIZE
++#endif
+ 
+-fn partial_index(row: u32, thread: u32) -> u32 {
+-    return row * WG_SIZE + thread;
++// 列ごとに部分和を置く領域を分ければ、全列が 1 回の同期を共有できる。
++var<workgroup> partial_sums: array<f32, REDUCTION_COLS * OUTPUTS_PER_WG * PARTIAL_STRIDE>;
++
++fn partial_index(col: u32, row: u32, lane: u32) -> u32 {
++    return (col * OUTPUTS_PER_WG + row) * PARTIAL_STRIDE + lane;
+ }
+ 
+ @compute @workgroup_size(WG_SIZE)
+@@ -108,60 +118,69 @@
+     let acc = accumulate_vec_dot(thread_id, row_base, src0_batch_offset, src1_idx_base);
+ #endif
+ 
+-    for (var col = 0u;col < NUM_COLS;col += 1) {
++#ifdef USE_SUBGROUP_REDUCTION
++    for (var first_col = 0u; first_col < NUM_COLS; first_col += REDUCTION_COLS) {
++        for (var col = 0u; col < REDUCTION_COLS; col++) {
++            for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
++                let subgroup_total = subgroupAdd(acc[first_col + col][row]);
++                if (subgroup_invocation_id == 0u) {
++                    partial_sums[partial_index(col, row, subgroup_id)] = subgroup_total;
++                }
++            }
++        }
+ 
+-#ifdef USE_SUBGROUP_REDUCTION
+-            for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
+-                let subgroup_total = subgroupAdd(acc[col][row]);
++        workgroupBarrier();
++
++        for (var col = 0u; col < REDUCTION_COLS; col++) {
++            for (var row = subgroup_id; (row < OUTPUTS_PER_WG) && (row_base + row < params.m); row += num_subgroups) {
++                var row_acc = 0.0f;
++                for (var k = subgroup_invocation_id; k < num_subgroups; k += subgroup_size) {
++                    row_acc += partial_sums[partial_index(col, row, k)];
++                }
++                let row_total = subgroupAdd(row_acc);
+                 if (subgroup_invocation_id == 0u) {
+-                    partial_sums[partial_index(row, subgroup_id)] = subgroup_total;
++                    dst[dst_idx_base + (first_col + col) * params.m + row] = row_total;
++                }
++            }
++        }
++
++#if REDUCTION_COLS < NUM_COLS
++        workgroupBarrier();
++#endif
++    }
++#endif
++
++#ifdef USE_WORKGROUP_REDUCTION
++    for (var col = 0u; col < NUM_COLS; col++) {
++        for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
++            partial_sums[partial_index(0u, row, thread_id)] = acc[col][row];
++        }
++
++        workgroupBarrier();
++
++        var stride = WG_SIZE / 2u;
++
++        while (stride > 0) {
++            if (thread_id < stride) {
++                for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
++                    partial_sums[partial_index(0u, row, thread_id)] += partial_sums[partial_index(0u, row, thread_id + stride)];
+                 }
+             }
+ 
+             workgroupBarrier();
++            stride = stride / 2;
++        }
+ 
+-            for (var row = subgroup_id; (row < OUTPUTS_PER_WG) && (row_base + row < params.m); row += num_subgroups) {
+-                let output_row = row_base + row;
+-                var row_acc = 0.0f;
+-                for (var k = subgroup_invocation_id; k < num_subgroups; k += subgroup_size) {
+-                    row_acc += partial_sums[partial_index(row, k)];
+-                }
+-                let row_total = subgroupAdd(row_acc);
+-                if (subgroup_invocation_id == 0) {
+-                    dst[dst_idx_base + col * params.m + row] = row_total;
+-                }
++        if (thread_id < OUTPUTS_PER_WG) {
++            let output_row = row_base + thread_id;
++            if (output_row < params.m) {
++                dst[dst_idx_base + col * params.m + thread_id] = partial_sums[partial_index(0u, thread_id, 0)];
+             }
++        }
++
++#if NUM_COLS > 1
++        workgroupBarrier();
+ #endif
+-
+-#ifdef USE_WORKGROUP_REDUCTION
+-            for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
+-                partial_sums[partial_index(row, thread_id)] = acc[col][row];
+-            }
+-
+-            workgroupBarrier();
+-
+-            var stride = WG_SIZE / 2u;
+-
+-            while (stride > 0) {
+-                if (thread_id < stride) {
+-                    for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
+-                        partial_sums[partial_index(row, thread_id)] += partial_sums[partial_index(row, thread_id + stride)];
+-                    }
+-                }
+-
+-                workgroupBarrier();
+-                stride = stride / 2;
+-            }
+-
+-            if (thread_id < OUTPUTS_PER_WG) {
+-                let output_row = row_base + thread_id;
+-                if (output_row < params.m) {
+-                    dst[dst_idx_base + col * params.m + thread_id] = partial_sums[partial_index(thread_id, 0)];
+-                }
+-            }
++    }
+ #endif
+-
+-    workgroupBarrier();
+-
+-    }
+ }
+diff --git a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl
+--- a/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl
++++ b/llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_q_acc.tmpl
+@@ -1,5 +1,4 @@
+ #ifdef U32_DEQUANT_HELPERS
+-#define SRC0_TYPE u32
+ 
+ fn byte_of(v: u32, b: u32) -> u32 {
+     return (v >> (b * 8u)) & 0xFFu;
+@@ -11,7 +10,11 @@
+ }
+ #endif
+ 
++#ifdef MUL_ACC_Q4_K
++#define SRC0_TYPE vec4<u32>
++#else
+ #define SRC0_TYPE SRC0_INNER_TYPE
++#endif
+ #define SRC1_TYPE SRC1_INNER_TYPE
+ 
+ #ifdef LEGACY_QUANTS_HANDLING
+@@ -362,18 +365,11 @@
+         f32(src1q[q8_block_idx].s),
+     );
+ }
+-fn get_dm(block_byte_base: u32) -> vec2<f32> {
+-    return vec2<f32>(
+-        f32(load_f16_at_src0(block_byte_base + 0u)),
+-        f32(load_f16_at_src0(block_byte_base + 2u)),
+-    );
+-}
+-fn get_scale_min(block_byte_base: u32, tid: u32) -> vec2<f32> {
++fn decode_scale_min(scales: vec3<u32>, tid: u32) -> vec2<f32> {
+     let sc_m_idx = tid / 2u;
+-    let scales_byte_base = block_byte_base + 4u;
+-    let scales0_3  = load_u32_at_src0_aligned(scales_byte_base);
+-    let scales4_7  = load_u32_at_src0_aligned(scales_byte_base + 4u);
+-    let scales8_11 = load_u32_at_src0_aligned(scales_byte_base + 8u);
++    let scales0_3 = scales.x;
++    let scales4_7 = scales.y;
++    let scales8_11 = scales.z;
+ 
+     let byte_idx = sc_m_idx & 3u;
+     let is_high = sc_m_idx >= 4u;
+@@ -398,17 +394,27 @@
+     let nibble = (tid >> 1u) % 2u;
+     let q_qs_byte_base = block_byte_base + 16u + 32u * iq4 + 16u * phase;
+     let qs_shift = 4u * nibble;
+-    return vec4<u32>(
+-        (load_u32_at_src0_aligned(q_qs_byte_base) >> qs_shift) & 0x0F0F0F0Fu,
+-        (load_u32_at_src0_aligned(q_qs_byte_base + 4u) >> qs_shift) & 0x0F0F0F0Fu,
+-        (load_u32_at_src0_aligned(q_qs_byte_base + 8u) >> qs_shift) & 0x0F0F0F0Fu,
+-        (load_u32_at_src0_aligned(q_qs_byte_base + 12u) >> qs_shift) & 0x0F0F0F0Fu,
+-    );
++    // 144 byte のブロックと、その中の量子化値は 16 byte 境界にある。
++    return (SRC0[q_qs_byte_base / 16u] >> vec4<u32>(qs_shift)) & vec4<u32>(0x0F0F0F0Fu);
+ }
+ #endif // MUL_ACC_Q4_K
+ 
+ #ifdef MUL_ACC_Q5_K
+ #define BLOCK_SIZE_BYTES 176
++fn get_dm(block_byte_base: u32) -> vec2<f32> {
++    return vec2<f32>(
++        f32(load_f16_at_src0(block_byte_base + 0u)),
++        f32(load_f16_at_src0(block_byte_base + 2u)),
++    );
++}
++fn get_scale_min(block_byte_base: u32, tid: u32) -> vec2<f32> {
++    let scales_byte_base = block_byte_base + 4u;
++    return decode_scale_min(vec3<u32>(
++        load_u32_at_src0_aligned(scales_byte_base),
++        load_u32_at_src0_aligned(scales_byte_base + 4u),
++        load_u32_at_src0_aligned(scales_byte_base + 8u),
++    ), tid);
++}
+ fn repack_a(block_byte_base: u32, tid: u32) -> vec4<u32> {
+     let iq4 = tid / 4u;
+     let phase = tid % 2u;
+@@ -431,6 +437,14 @@
+ #ifdef MUL_ACC_Q6_K
+ #define BLOCK_SIZE_BYTES 210
+ #define B_DS_TYPE f32
++fn load_q6_k_words(byte_base: u32) -> vec4<u32> {
++    let word_base = byte_base / 4u;
++    let words = vec4<u32>(SRC0[word_base], SRC0[word_base + 1u], SRC0[word_base + 2u], SRC0[word_base + 3u]);
++    // 210 byte のブロックは交互に 2 byte ずれる。4 語の再構成で隣り合うロードを共有する。
++    // 上位ビット列の直後にも同じブロックのスケールがあり、5 語目は範囲内にある。
++    let next_words = vec4<u32>(words.yzw, SRC0[word_base + 4u]);
++    return select(words, (words >> vec4<u32>(16u)) | (next_words << vec4<u32>(16u)), (byte_base & 2u) != 0u);
++}
+ fn repack_a(block_byte_base: u32, tid: u32) -> vec4<u32> {
+     let half_blk = tid / 8u;
+     let sub      = (tid % 8u) / 2u;
+@@ -440,13 +454,13 @@
+     let ql_shift = 4u * (sub >> 1u);
+     let qh_shift = 2u * sub;
+ 
+-    var res: vec4<u32>;
+-    for (var i = 0u; i < 4u; i++) {
+-        let ql = (load_u32_at_src0(ql_byte_base + 4u * i) >> ql_shift) & 0x0F0F0F0Fu;
+-        let qh = (load_u32_at_src0(qh_byte_base + 4u * i) >> qh_shift) & 0x03030303u;
+-        res[i] = sub_packed_bytes(ql | (qh << 4u), 32u);
+-    }
+-    return res;
++    let ql = (load_q6_k_words(ql_byte_base) >> vec4<u32>(ql_shift)) & vec4<u32>(0x0F0F0F0Fu);
++    let qh = (load_q6_k_words(qh_byte_base) >> vec4<u32>(qh_shift)) & vec4<u32>(0x03030303u);
++    let q = ql | (qh << vec4<u32>(4u));
++    return vec4<u32>(
++        sub_packed_bytes(q.x, 32u), sub_packed_bytes(q.y, 32u),
++        sub_packed_bytes(q.z, 32u), sub_packed_bytes(q.w, 32u),
++    );
+ }
+ fn repack_b_dm(q8_block_idx: u32) -> B_DS_TYPE {
+     return B_DS_TYPE(src1q[q8_block_idx].d);
+@@ -479,9 +493,15 @@
+             if (output_row < params.m) {
+                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
+                 let a_repacked = repack_a(block_byte_base, tid);
++#ifdef MUL_ACC_Q4_K
++                let header = SRC0[block_byte_base / 16u];
++                let dm = vec2<f32>(bitcast<vec2<f16>>(header.x));
++                let scale_min = decode_scale_min(header.yzw, tid);
++#else
+                 let dm = get_dm(block_byte_base);
+ #ifndef MUL_ACC_Q1_0
+                 let scale_min = get_scale_min(block_byte_base, tid);
++#endif
+ #endif
+                 for (var col = 0u;col < NUM_COLS;col += 1) {
+                     let b_repacked = b_qs_cols[col];

@@ -5,7 +5,7 @@ import { pageReadable, runaway, splitLong, untranslated, worthSelection, worthTr
 import { layout } from '../extension/pdf/layout.js';
 import { classifyFontFamily, DEFAULT_PAGE_FONTS, fontFileSpec, normalizePageFonts, pickFontWeights } from '../extension/shared/fonts.js';
 import { translateBatch } from '../extension/core/translator.js';
-import { streamPartial } from '../extension/core/engine.js';
+import { cancel, CancelledError, forget, streamPartial } from '../extension/core/engine.js';
 import { decode, encode, previewLine, remainingSource } from '../extension/shared/markup.js';
 import { LOG_SOURCE, MSG, PDF_BATCH_PORT } from '../extension/shared/messages.js';
 import { paragraphGeometry, planParagraph } from '../extension/pdf/plan.js';
@@ -15,6 +15,7 @@ import { createPages } from '../extension/ui/pdf-pages.js';
 import { createStore } from '../extension/ui/pdf-state.js';
 import { analyzeUx, dispatchDiagnostics, median } from './profile/replay-ux-analysis.mjs';
 import { adapterLabel, chosenAdapter, distinctAdapters, isEngineCrash, parseGpuReport } from '../extension/offscreen/gpu.js';
+import { createSlots } from '../extension/offscreen/slots.js';
 
 const pdfParas = (...texts) => texts.map((text) => ({ text, plain: text, size: 12, lines: 1 }));
 
@@ -224,12 +225,14 @@ test('runaway：正常な訳文と原文にある繰り返しは打ち切らな�
   assert.equal(runaway('コピー済み コピー済み コピー済み コピー済み コピー済み コピー済み', 1, 'Copied Copied Copied Copied Copied Copied'.length), 0, '原文の並びと同じ長さなら止めない');
 });
 
-test('translateBatch：モデルが1段落を複数行に分けて返しても、各段落に自分の訳が全文付く', async () => {
+test('translateBatch：行がずれたバッチを並行して訳し直し、行番号とキャッシュを保つ', async (t) => {
   // 訳文のキャッシュは IndexedDB の無い Node ではメモリーだけで動き、開けない旨を警告する。試験の出力に混ぜない。
-  mock.method(console, 'warn', () => {});
+  t.mock.method(console, 'warn', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout'] }); // IndexedDB への書き込みはこの試験の対象外。
   const texts = ['Alpha paragraph.', 'Beta has three sentences. One. Two.', 'Gamma paragraph.', 'Delta paragraph.'];
   const want = ['アルファの段落。', 'ベータは3文ある。\nその1。\nその2。', 'ガンマの段落。', 'デルタの段落。'];
   const previews = [];
+  const retries = new Map();
   let old;
   // Offscreen Documentの代わり。原文の各行を訳し（Beta だけ3行に分ける）、offscreen.js と同じく1字ずつ runaway に通して打ち切る。
   globalThis.chrome = {
@@ -240,6 +243,10 @@ test('translateBatch：モデルが1段落を複数行に分けて返しても�
           old = { requestId: m.requestId, previewId: m.previewId, pageRows: m.pageRows, text: '古い訳。\nずれた訳。' };
           streamPartial(old);
         } else {
+          assert.equal(m.pageBatch, true);
+          const reply = Promise.withResolvers();
+          retries.set(m.pageRows[0], reply);
+          await reply.promise;
           streamPartial(old); // 訳し直しの最中に遅れて届いた、やり直し前の生成の途中経過。
           streamPartial({ requestId: m.requestId, previewId: m.previewId, pageRows: m.pageRows, text: '新しい訳。' });
         }
@@ -247,17 +254,95 @@ test('translateBatch：モデルが1段落を複数行に分けて返しても�
         let text = '';
         let keep = 0;
         for (const ch of full) if ((keep = runaway((text += ch), m.lines, m.sourceChars))) break;
-        return { ok: true, text: keep ? text.slice(0, keep) : text, cut: !!keep, tokens: 0, loadMs: 0 };
+        return { ok: true, text: keep ? text.slice(0, keep) : text, cut: !!keep, tokens: 10, loadMs: 3 };
       },
     },
   };
-  const { results } = await translateBatch(texts, { model: 'unit-test', form: 'polite', requestId: 'pdf:unit:1', onPreview: (lines) => previews.push(lines) });
+  const options = { model: 'unit-test', form: 'polite', requestId: 'pdf:unit:1', pageBatch: true, onPreview: (lines) => previews.push(lines) };
+  const batch = translateBatch(texts, options);
+  await new Promise(setImmediate);
+  assert.deepEqual([...retries.keys()], [0, 1, 2, 3], '返事を待たず、訳し直す行をすべて送る');
+  const reversed = [3, 2, 1, 0];
+  for (const i of reversed) retries.get(i).resolve();
+  const { results, stats } = await batch;
   assert.deepEqual(results, want);
+  assert.deepEqual(stats, { requests: 5, fallback: true, tokens: 50, loadMs: 3 });
   assert.deepEqual(previews, [
     [{ i: 0, text: '古い訳。', complete: true }, { i: 1, text: 'ずれた訳。', complete: false }],
     texts.map((_, i) => ({ i, text: '', complete: false })),
-    ...texts.map((_, i) => [{ i, text: '新しい訳。', complete: false }]),
+    ...reversed.map((i) => [{ i, text: '新しい訳。', complete: false }]),
   ]);
+  const hasDocument = t.mock.method(chrome.offscreen, 'hasDocument', () => assert.fail('キャッシュに全件あるときはモデルを使わない'));
+  assert.deepEqual(await translateBatch(texts, options), {
+    results: want, stats: { requests: 0, fallback: false, tokens: 0, loadMs: 0 },
+  });
+  assert.equal(hasDocument.mock.callCount(), 0);
+});
+
+test('translateBatch：訳し直しを取り消した後も同じバッチの生成がすべて終わるまで待つ', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const requestId = 'page:unit:cancel-retries';
+  const retries = [];
+  const previousChrome = globalThis.chrome;
+  t.after(() => { forget(requestId); globalThis.chrome = previousChrome; });
+  globalThis.chrome = {
+    offscreen: { hasDocument: async () => true },
+    runtime: {
+      async sendMessage(m) {
+        if (m.type === MSG.MODEL_CANCEL) return { ok: true };
+        if (m.lines > 1) return { ok: true, text: '行数が足りない。' };
+        const reply = Promise.withResolvers();
+        retries.push(reply);
+        return reply.promise;
+      },
+    },
+  };
+  let done = false;
+  const batch = translateBatch(['The first sentence to cancel.', 'The second sentence to cancel.'],
+    { model: 'unit-test', form: 'polite', requestId, pageBatch: true });
+  const rejected = assert.rejects(batch, CancelledError).then(() => (done = true));
+  await new Promise(setImmediate);
+  assert.equal(retries.length, 2);
+  await cancel(requestId);
+  retries[0].resolve({ ok: false, cancelled: true });
+  await new Promise(setImmediate);
+  assert.equal(done, false);
+  retries[1].resolve({ ok: true, text: '取り消す直前に届いた訳。' });
+  await rejected;
+});
+
+test('ページのスロットは読み込めた本数に従い、空き待ちを取り消しても残り1本を選択範囲の翻訳に使える', async () => {
+  for (const parallel of [1, 4, 8, 16]) {
+    const pool = createSlots(parallel + 1);
+    const { signal } = new AbortController();
+    const pages = await Promise.all(Array.from({ length: parallel }, () => pool.acquire(true, signal)));
+    const stale = new AbortController();
+    const cancelled = pool.acquire(true, stale.signal);
+    let nextRelease;
+    const next = pool.acquire(true, signal).then((release) => (nextRelease = release));
+    const releaseText = await pool.acquire(false, signal);
+    stale.abort();
+    assert.equal(await cancelled, null);
+    assert.equal(nextRelease, undefined);
+    releaseText();
+    await new Promise(setImmediate);
+    assert.equal(nextRelease, undefined, 'ページ翻訳は選択範囲・テキスト翻訳用の枠を使わない');
+    pages.pop()();
+    (await next)();
+    pages.forEach((release) => release());
+  }
+});
+
+test('モデルの切り替え時は空き待ちの生成を終了する', async () => {
+  const pool = createSlots(2);
+  const { signal } = new AbortController();
+  const release = await pool.acquire(true, signal);
+  const waiting = pool.acquire(true, signal);
+  const error = new Error('モデルを切り替えました');
+  pool.close(error);
+  release();
+  await assert.rejects(waiting, error);
+  await assert.rejects(pool.acquire(false, signal), error);
 });
 
 test('自動調整の16本は同じバッチ数で比較し、実際に16本で読み込めたときだけ採用する', async (t) => {

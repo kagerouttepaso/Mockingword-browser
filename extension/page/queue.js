@@ -1,4 +1,4 @@
-// 訳す順番と送信。キャッシュにある訳を先に置き換え、残りを優先順とDOMのバッチで数行ずつまとめて、設定の同時実行数まで同時に送る。
+// 訳す順番と送信。キャッシュにある訳を先に置き換え、残りを優先順とDOMのバッチで数行ずつまとめて送る。
 // 古くなったバッチ（段落が消えた・文字が変わった）は取り消す。設計は docs/04_ページの翻訳.md「訳す順番と送信」。
 
 import { MSG } from '../shared/messages.js';
@@ -14,9 +14,10 @@ import { debug, log, notify, seconds, send, state, tokensPerSecond, trace } from
 /** ページの短い項目をDOMのバッチで訳す。交互計測ではここだけfalseにすると従来の8行・400字へ戻る。 */
 const GROUP_CHUNKING = true;
 /**
- * 同時に送るバッチの数（設定画面の「同時実行数」、PCごと。既定8）。モデルはこれより1本多く同時に計算でき、残り1本を選択範囲・テキスト翻訳に空けておく。
- * 同時に送るとモデルがまとめて計算し、全体が速くなる（llama.cpp のネイティブ版で2Bの4本同時が1本ずつの約2.5倍）。
+ * ページ翻訳で同時に計算する上限（設定画面の「同時実行数」、PCごと。既定8）。
+ * 画面内の優先バッチを送った後は、次の2バッチをOffscreen Documentの空き待ちに先に送る。
  */
+const PREFETCH_BATCHES = 2;
 let workers = LOCAL_DEFAULTS.parallel;
 chrome.storage.local.get({ parallel: LOCAL_DEFAULTS.parallel }).then((s) => (workers = normalizeLocal(s).parallel)).catch(() => {});
 chrome.storage.onChanged.addListener((c, area) => {
@@ -37,7 +38,7 @@ const waitKey = (text) => `${state.generation}\n${text}`;
  */
 export function isQueued(para) {
   if (state.pending.has(para)) return true;
-  for (const c of state.chunks.values()) if (c.paras.includes(para)) return true;
+  for (const c of state.chunks.values()) if (c.generation === state.generation && c.paras.includes(para)) return true;
   return waiting.get(waitKey(para.text))?.has(para) ?? false;
 }
 
@@ -155,9 +156,11 @@ let firstBatch = null;
 /** 優先順の先頭を最初に送り、空き枠には画面内の続きを送る。画面外だけのバッチは最初の返事まで待つ。 */
 export function pump() {
   if (firstBatch?.generation !== state.generation) firstBatch = null;
-  while (state.chunks.size < workers && !state.halted && state.mode !== 'orig' && state.pending.size > 0) {
+  while (!state.halted && state.mode !== 'orig' && state.pending.size > 0) {
     const first = state.chunks.get(firstBatch?.id);
     const viewportOnly = (first && !first.cancelling) || frontBusy();
+    const limit = workers + (viewportOnly ? 0 : PREFETCH_BATCHES);
+    if (state.chunks.size >= limit) break;
     const chunk = nextChunk(viewportOnly);
     if (chunk.length === 0) break;
     const run = runChunk(chunk, state.generation);
@@ -248,13 +251,13 @@ async function runChunk(chunk, generation) {
 }
 
 /**
- * 送ったバッチのうち、段落がすべてページから消えたか、文字が変わったものを取り消す。
+ * 前の世代のバッチと、段落がすべてページから消えたか、文字が変わったバッチを取り消す。
  * 取り消すとOffscreen Document側で生成を止め、枠を空ける。
  */
 export function cancelStale() {
   for (const [id, c] of state.chunks) {
     if (c.cancelling) continue;
-    if (!c.paras.every((p, i) => !connected(p) || p.text !== c.texts[i])) continue;
+    if (c.generation === state.generation && !c.paras.every((p, i) => !connected(p) || p.text !== c.texts[i])) continue;
     c.cancelling = true;
     trace('取り消し', { id, age: Math.round(performance.now() - c.t) });
     notify({ type: MSG.CANCEL, id });

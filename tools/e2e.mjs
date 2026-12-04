@@ -7,6 +7,7 @@ import path from 'node:path';
 import { click, dragSelect, launch, message, reporter, sleep, tabIdOf, toPage } from './lib/browser.mjs';
 // 初回読込みの動作を保ち、モデルのバイトだけを共有キャッシュから供給する。
 import { enableModelCache } from './lib/browser.mjs';
+import { HELPER_INSTALLER, HELPER_RELEASES } from '../extension/shared/native-settings.js';
 
 const SHOTS = path.join(process.env.TEMP ?? '.', 'plamo-e2e-shots');
 const PORT = 18990;
@@ -91,7 +92,36 @@ const b = await launch();
 try {
   await enableModelCache(b, { models: ['0.8B'] });
   const settings = await b.eval(b.ext, `chrome.storage.sync.get(null)`);
-  t.check('新しく入れたときの設定', settings.settingsVersion === 4 && settings.device === undefined, JSON.stringify(settings));
+  const options = await b.eval(b.ext, `(() => {
+    const sections = [...document.querySelectorAll('main > details')];
+    const storage = document.querySelector('#model-files').closest('details');
+    storage.querySelector('summary').focus();
+    return {
+      collapsed: sections.length === 4 && sections.every(section => !section.open),
+      basicVisible: document.querySelector('#target').getClientRects().length > 0,
+      nativeVisible: document.querySelector('#native-download').getClientRects().length > 0,
+      installer: document.querySelector('#native-download').href,
+      releases: document.querySelector('#native-releases').href,
+      versionsMatch: [...document.querySelectorAll('[data-app-version]')].every(el =>
+        el.textContent === 'v' + chrome.runtime.getManifest().version),
+    };
+  })()`);
+  const enter = async () => {
+    const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+    await b.send('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', ...key }, b.ext);
+    await b.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, b.ext);
+  };
+  await enter();
+  const storageOpened = await b.eval(b.ext, `document.querySelector('#model-files-refresh').closest('details').open`);
+  await enter();
+  const storageClosed = await b.eval(b.ext, `(() => {
+    const storage = document.querySelector('#model-files-refresh').closest('details');
+    return !storage.open && document.activeElement === storage.querySelector('summary:focus-visible');
+  })()`);
+  t.check('新しく入れたときの設定と折りたたみ', settings.settingsVersion === 4 && settings.device === undefined &&
+    options.collapsed && options.basicVisible && options.nativeVisible === (process.platform === 'win32') && options.versionsMatch &&
+    options.installer === HELPER_INSTALLER && options.releases === HELPER_RELEASES && storageOpened && storageClosed,
+    JSON.stringify({ ...options, storageOpened, storageClosed }));
   await b.eval(b.ext, `chrome.storage.sync.set({ debugLog: true })`);
   // モデルを取得・読み込んでおく（以降の時間に取得を含めない）。
   const warm = Date.now();
@@ -166,21 +196,29 @@ try {
   await message(b, { type: 'page-action', tabId, action: 'stop' });
 
   // ---- 選択範囲の「訳」アイコンと吹き出し ----
-  await click(b, page.session, 900, 800);
+  await b.send('Target.activateTarget', { targetId: page.targetId });
+  await b.eval(page.session, `getSelection().removeAllRanges()`);
   await dragSelect(b, page.session, '#p4', 2, 500);
-  const icon = await b.eval(page.session, `(() => { const h = document.querySelector('html > .plamo-ui-host'); return h ? { x: parseFloat(h.style.left) + 14, y: parseFloat(h.style.top) + 14 } : null; })()`);
-  t.check('文章を選ぶと「訳」アイコンが出る', !!icon);
+  const icon = await b.waitFor(() => b.eval(page.session, `(() => {
+    const host = document.querySelector('html > .plamo-ui-host[translate="no"]');
+    if (!host) return null;
+    const { x, y, width, height } = host.getBoundingClientRect();
+    return width > 0 && height > 0 && { x: x + width / 2, y: y + height / 2 };
+  })()`), 5000, 100);
+  t.check('文章を選ぶと「訳」アイコンが出る', !!icon,
+    icon ? '' : await b.eval(page.session, `JSON.stringify({ selection: getSelection().toString(), focused: document.hasFocus() })`));
+  let bubble;
   if (icon) {
     await click(b, page.session, icon.x, icon.y);
-    const bubble = await b.waitFor(async () => {
+    bubble = await b.waitFor(async () => {
       const s = await b.eval(page.session, `document.querySelector('.plamo-bubble')?.innerText ?? ''`);
       return s && !s.startsWith('翻訳中') && s;
     }, 20000);
-    t.check('アイコンを押すと吹き出しに訳が出る', /テキスト翻訳で開く/.test(bubble ?? ''), bubble?.replace(/\s+/g, ' '));
     await b.screenshot(page.session, path.join(SHOTS, 'bubble.png'));
   }
+  t.check('アイコンを押すと吹き出しに訳が出る', /テキスト翻訳で開く/.test(bubble ?? ''), bubble?.replace(/\s+/g, ' '));
   await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, page.session);
-  await click(b, page.session, 900, 800);
+  await b.eval(page.session, `getSelection().removeAllRanges()`);
   await dragSelect(b, page.session, '#ja', 2, 300);
   t.check('日本語を選んでもアイコンは出ない', !(await b.eval(page.session, `!!document.querySelector('html > .plamo-ui-host')`)));
 

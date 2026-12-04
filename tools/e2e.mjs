@@ -7,6 +7,7 @@ import path from 'node:path';
 import { click, dragSelect, launch, message, reporter, sleep, tabIdOf, toPage } from './lib/browser.mjs';
 // 初回読込みの動作を保ち、モデルのバイトだけを共有キャッシュから供給する。
 import { enableModelCache } from './lib/browser.mjs';
+import { HELPER_INSTALLER, HELPER_RELEASES } from '../extension/shared/native-settings.js';
 
 const SHOTS = path.join(process.env.TEMP ?? '.', 'plamo-e2e-shots');
 const PORT = 18990;
@@ -91,7 +92,36 @@ const b = await launch();
 try {
   await enableModelCache(b, { models: ['0.8B'] });
   const settings = await b.eval(b.ext, `chrome.storage.sync.get(null)`);
-  t.check('新しく入れたときの設定', settings.settingsVersion === 4 && settings.device === undefined, JSON.stringify(settings));
+  const options = await b.eval(b.ext, `(() => {
+    const sections = [...document.querySelectorAll('main > details')];
+    const storage = document.querySelector('#model-files').closest('details');
+    storage.querySelector('summary').focus();
+    return {
+      collapsed: sections.length === 4 && sections.every(section => !section.open),
+      basicVisible: document.querySelector('#target').getClientRects().length > 0,
+      nativeVisible: document.querySelector('#native-download').getClientRects().length > 0,
+      installer: document.querySelector('#native-download').href,
+      releases: document.querySelector('#native-releases').href,
+      versionsMatch: [...document.querySelectorAll('[data-app-version]')].every(el =>
+        el.textContent === 'v' + chrome.runtime.getManifest().version),
+    };
+  })()`);
+  const enter = async () => {
+    const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+    await b.send('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', ...key }, b.ext);
+    await b.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, b.ext);
+  };
+  await enter();
+  const storageOpened = await b.eval(b.ext, `document.querySelector('#model-files-refresh').closest('details').open`);
+  await enter();
+  const storageClosed = await b.eval(b.ext, `(() => {
+    const storage = document.querySelector('#model-files-refresh').closest('details');
+    return !storage.open && document.activeElement === storage.querySelector('summary:focus-visible');
+  })()`);
+  t.check('新しく入れたときの設定と折りたたみ', settings.settingsVersion === 4 && settings.device === undefined &&
+    options.collapsed && options.basicVisible && options.nativeVisible === (process.platform === 'win32') && options.versionsMatch &&
+    options.installer === HELPER_INSTALLER && options.releases === HELPER_RELEASES && storageOpened && storageClosed,
+    JSON.stringify({ ...options, storageOpened, storageClosed }));
   await b.eval(b.ext, `chrome.storage.sync.set({ debugLog: true })`);
   // モデルを取得・読み込んでおく（以降の時間に取得を含めない）。
   const warm = Date.now();

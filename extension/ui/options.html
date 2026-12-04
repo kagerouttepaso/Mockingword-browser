@@ -2,214 +2,202 @@
 <html lang="ja">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Mockingwordの設定</title>
   <link rel="stylesheet" href="ui.css">
-  <style>
-    body { margin: 24px; max-width: 680px; }
-    fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 0 0 16px; padding: 8px 16px 12px; }
-    legend { font-weight: bold; padding: 0 4px; }
-    label { display: block; }
-    label.inline { display: inline-flex; align-items: center; gap: 6px; margin: 6px 0; }
-    select { margin: 4px 0; }
-    #status { padding: 8px 12px; border-radius: 6px; background: var(--panel); display: flex; align-items: center; gap: 8px; }
-    #status span { flex: 1; }
-    small { color: var(--muted); }
-    h3 { font-size: 1em; margin: 14px 0 4px; }
-    .tune-box { margin-top: 8px; padding: 8px 12px; border-radius: 6px; background: var(--panel); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .tune-box > span:first-child { flex: 1 1 280px; }
-    .tune-box .buttons { display: flex; gap: 6px; }
-    #tunerows { margin-top: 8px; border-collapse: collapse; width: 100%; font-size: 0.92em; }
-    #tunerows th, #tunerows td { border-bottom: 1px solid var(--line); padding: 3px 6px; text-align: left; }
-    #tunerows tr.best td { font-weight: bold; }
-    .font-rows { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
-    .font-rows.is-disabled { opacity: 0.55; pointer-events: none; }
-    .font-row { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; background: var(--panel); }
-    .font-row-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .font-row-title { display: flex; flex-direction: column; gap: 2px; }
-    .font-row-ctrl { display: flex; align-items: center; gap: 8px; }
-    .font-current-name { font-weight: 600; font-size: 0.95em; }
-    .font-preview { margin-top: 6px; padding: 6px 8px; border-radius: 4px; border: 1px solid var(--line); font-size: 15px; line-height: 1.5; }
-    .font-picker { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
-    .font-search { width: 100%; box-sizing: border-box; padding: 6px 8px; margin-bottom: 6px; }
-    .font-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--line); border-radius: 4px; display: flex; flex-direction: column; }
-    .font-group-title { font-size: 0.8em; color: var(--muted); padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; }
-    .font-option { display: flex; justify-content: space-between; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 6px 8px; border: 0; border-bottom: 1px solid var(--line); background: transparent; cursor: pointer; font: inherit; color: inherit; border-radius: 0; }
-    .font-option:hover { background: var(--line); }
-    .font-option.selected { font-weight: bold; }
-    .font-option-row { display: flex; align-items: stretch; border-bottom: 1px solid var(--line); }
-    .font-option-row .font-option { flex: 1; border-bottom: 0; }
-    .font-try-btn { flex: 0 0 auto; border: 0; border-left: 1px solid var(--line); background: transparent; color: var(--muted); padding: 4px 10px; font-size: 0.82em; cursor: pointer; border-radius: 0; }
-    .font-try-btn:hover { background: var(--line); color: inherit; }
-    .font-try-btn:disabled { opacity: 0.6; cursor: default; }
-    .font-empty { padding: 10px 8px; color: var(--muted); font-size: 0.9em; }
-    .font-footer { margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .font-footer > small { flex: 1; }
-  </style>
-<script type="module" src="theme.js"></script>
+  <link rel="stylesheet" href="options.css">
+  <script type="module" src="theme.js"></script>
 </head>
 <body class="mw-settings">
   <h1 class="brand"><img src="../icons/icon48.png" alt=""><span>Mocking<span class="brand-word">word</span></span><span class="screen-title">設定</span><small class="app-version" data-app-version></small></h1>
-  <p><small>翻訳はすべてブラウザーの中（WebGPU か CPU）で行い、ページの文章は外へ出ません。モデルは初回だけ Hugging Face から取得して、拡張機能の中に保存します。</small></p>
-
-  <fieldset>
-    <legend>画面の色</legend>
-    <label>テーマ
-      <select id="theme" name="theme">
-        <option value="system">端末に合わせる</option>
-        <option value="light">ライト（さえずりの紙）</option>
-        <option value="dark">ダーク（夜の鳥）</option>
-      </select>
-    </label>
-  </fieldset>
-
-  <fieldset>
-    <legend>翻訳モデル</legend>
-    <label><input type="radio" name="model" value="0.8B"> 0.8B（既定。速い。初回に約570MBを取得）</label>
-    <label><input type="radio" name="model" value="2B"> 2B（訳が正確。慣用句や口語の取り違えが少ない。約3倍遅い。初回に約1.8GBを取得）</label>
-    <small>ボタンのメニューからも切り替えられます。訳したページで切り替えると、新しいモデルで訳し直します。</small>
-  </fieldset>
-
-  <fieldset id="native-section" hidden>
-    <legend>ネイティブ実行（Windows）</legend>
-    <label><input type="checkbox" id="nativeHelper"> 同じPCに導入したヘルパーで翻訳を高速化する</label>
-    <small>許可してオンにすると、原文を同じPCのヘルパーに渡します。ヘルパーが使えない場合はブラウザー内で翻訳を続けます。動作モードで CPU を選んだ場合と速度の測定はブラウザー内で実行します。</small>
-    <div class="tune-box">
-      <div><span id="native-state" role="status"></span><br><small id="native-detail"></small></div>
-      <span class="buttons"><button id="native-reload" hidden>今すぐ再読み込み</button><button id="native-check" disabled>接続を確認</button></span>
-    </div>
-    <p><small id="native-route"></small> <small id="native-reason"></small></p>
-    <progress id="native-progress" aria-label="モデルの準備" hidden></progress>
-    <small id="native-progress-text"></small>
-    <p><small id="native-available"></small> <button id="native-update" hidden>更新を開始</button></p>
-    <p id="native-notice" role="status"></p>
-    <small><a id="native-releases" target="_blank" rel="noreferrer">公式 GitHub Releases</a> からインストーラーを取得し、公開の SHA-256 と照合してください。署名がないため、Windows SmartScreen の警告が出ることがあります。照合済みのファイルを実行する場合は「詳細情報」→「実行」を選びます。組織の設定で実行できない場合は、ブラウザー内の翻訳を使えます。</small>
-  </fieldset>
-
-  <fieldset>
-    <legend>ブラウザー内モデルの管理</legend>
-    <div id="model-files"></div>
-    <button id="model-files-refresh" type="button">容量を再確認</button>
-    <p id="model-files-status" role="status">保存状況を確認しています…</p>
-  </fieldset>
-
-  <fieldset>
-    <legend>このPCの性能に合わせる</legend>
-    <small>この欄の設定はPCごとに保存し、ほかのPCへ同期しません（内蔵GPUのPCと単体GPUのPCで合う値が違うため）。
-      変えると、読み込んでいるモデルを解放し、次に訳すときに新しい設定で読み込みます。</small>
-    <h3>使う GPU</h3>
-    <div class="tune-box">
-      <span><span id="adapter">確かめています…</span><br><small id="gpunote"></small></span>
-      <span class="buttons"><button id="gpucheck">確かめ直す</button></span>
-    </div>
-    <small>単体GPU・外付けGPUで動かしたいとき：このブラウザーが使う GPU は、ブラウザーの外で決まり、拡張機能からは選べません。次のどちらかをしてブラウザーを再起動し、「確かめ直す」を押してください。</small>
-    <ol class="gpu-steps">
-      <li><small>Windows の設定（システム → ディスプレイ → グラフィックス）で、このブラウザーに「高パフォーマンス」か、使う GPU を選ぶ</small> <button id="opengraphics">設定を開く</button></li>
-      <li><small><code id="flagurl"></code> を Enabled にする</small> <button id="openflags">開く</button></li>
-    </ol>
-    <h3>動作モード</h3>
-    <label><input type="radio" name="device" value="auto"> 自動（GPU が使えれば GPU、使えない・計算が止まったときは CPU）</label>
-    <label><input type="radio" name="device" value="gpu"> GPU（WebGPU）</label>
-    <label><input type="radio" name="device" value="cpu"> CPU</label>
-    <h3>速さを測る</h3>
-    <div class="tune-box">
-      <span id="tunestate">「このPCに合わせる」を押すと、設定を変えながら同じ文章を訳して時間を比べ、速い設定を保存します（数分かかります。測っている間はPCを操作しないでください。0.8Bと2Bで合う値が違うので、モデルを替えたら合わせ直してください）。「今の設定で測る」は今の設定だけを測ります。</span>
-      <span class="buttons"><button id="tune">このPCに合わせる</button><button id="tunestop" hidden>途中でやめる</button><button id="speed">今の設定で測る</button></span>
-    </div>
-    <table id="tunerows" hidden>
-      <thead><tr><th>設定</th><th>試験用の文章24件を訳す時間（キャッシュなし）</th><th>最初の1件</th><th>生成の速さ</th><th></th></tr></thead>
-      <tbody></tbody>
-    </table>
-    <h3>細かい調整</h3>
-    <label class="inline">同時に翻訳する数 <select name="parallel" id="parallel"></select></label>
-    <br><small>ページの翻訳で、同時にモデルへ送る文章のまとめの数です。GPU の性能に余裕があるほど、多くすると全体が速くなります。多すぎると1件ずつが遅くなり、画面内が出るまでが延びます。</small>
-    <br><label class="inline">GPU へ一度に渡す量（ubatch） <select name="ubatch" id="ubatch"></select></label>
-    <br><small>原文を読み込むときに GPU へまとめて渡すトークン数です。単体GPUでは大きくすると速くなることがあり、内蔵GPUではメモリーを多く使うだけのことがあります。</small>
-    <br><label class="inline">CPU のスレッド数 <select name="threads" id="threads"></select></label>
-    <br><small>このPCは論理コア <span id="cores"></span> 個です。CPU で動かすとき（自動で CPU になったときを含む）に使います。</small>
-  </fieldset>
-
-  <fieldset>
-    <legend>メモリーの解放</legend>
-    <label class="inline">使わない時間が
-      <select name="idleMinutes" id="idleMinutes">
-        <option value="5">5分</option>
-        <option value="10">10分</option>
-        <option value="30">30分</option>
-        <option value="60">60分</option>
-        <option value="0">（解放しない）</option>
-      </select>
-      続いたら、モデルを解放する</label>
-    <br><small>解放した後は、次に訳すときに読み込み直します（保存済みのモデルから数秒）。</small>
-    <div id="status"><span>確認中…</span><button id="unload">今すぐ解放</button></div>
-    <div id="cache" style="margin-top: 8px; padding: 8px 12px; border-radius: 6px; background: var(--panel); display: flex; align-items: center; gap: 8px;">
-      <span id="cachestats" style="flex: 1;">翻訳のキャッシュ：確認中…</span>
-      <button id="cacheclear">キャッシュを消す</button>
-    </div>
-    <small>翻訳のキャッシュは、一度訳した文と訳文の組です。同じ文はモデルを使わずすぐ出します。最大2万件で、超えると古く使ったものから消します。</small>
-  </fieldset>
-
-  <fieldset>
-    <legend>訳文の言語</legend>
-    <select name="target" id="target"></select>
-    <br><small>ページの翻訳と選択範囲の訳を、この言語へ訳します。PDF翻訳では、画面で選ぶ言語の最初の値になります。テキスト翻訳の言語は、そのページで選びます。
-      訳したページで言語を変えたときは、もう一度「このページを訳す」（Alt+T）を押すと、新しい言語で訳し直します。</small>
-  </fieldset>
-
-  <fieldset id="form-fieldset">
-    <legend>訳文の文体</legend>
-    <label><input type="radio" name="form" value="polite"> です・ます</label>
-    <label><input type="radio" name="form" value="plain"> だ・である</label>
-  </fieldset>
-
-  <fieldset>
-    <legend>ページの翻訳：原文の言語</legend>
-    <select name="source" id="source"></select>
-    <br><small>既定の「自動」では、PLaMoが扱う53言語を段落ごとにモデルが判定して訳します。訳文の言語で書かれた段落は訳しません。
-      自動で訳が崩れるページだけ、言語を決めてください。テキスト翻訳の言語は、そのページで選びます。</small>
-  </fieldset>
-
-  <fieldset>
-    <legend>選択範囲の翻訳</legend>
-    <label><input type="checkbox" name="selectionIcon"> 文章を選んだら鳥のアイコンを出す（押すと選択範囲の訳を吹き出しで出す）</label>
-    <small>訳文の言語で書かれた選択（日本語へ訳すなら、かなを含む選択）や、入力欄の中の選択には出しません。右クリックの「選択範囲を…に訳す」はこの設定によらず使えます。</small>
-  </fieldset>
-
-  <fieldset>
-    <legend>ページの翻訳：訳したときの表示</legend>
-    <label><input type="radio" name="mode" value="trans"> 訳文だけ（原文と置き換える）</label>
-    <label><input type="radio" name="mode" value="both"> 原文と訳文を並べる</label>
-    <small>Alt+T（またはボタンのメニューの「このページを訳す」）をもう一度押すと原文に戻り、さらに押すとこの表示に戻ります。</small>
-  </fieldset>
-
-  <fieldset id="font-fieldset">
-    <legend>ページの翻訳：訳文のフォント</legend>
-    <small id="font-ja-only" hidden>訳文の言語が日本語のときだけ使います。今の訳文の言語では、訳文は元のページのフォントで表示します。</small>
-    <label class="inline"><input type="checkbox" id="pageFontsEnabled"> 元のページの雰囲気に合わせて日本語フォントを切り替える</label>
-    <br><small>見出しの等幅フォントや本文のサンセリフ・明朝・丸ゴシックを自動判定し、英数字は元サイトのフォントを残したまま日本語だけ雰囲気の近い書体にします。選んだフォントは初回だけ jsDelivr（Fontsource）から取得してブラウザー内にキャッシュします。</small>
-    <div id="fontRows" class="font-rows"></div>
-    <div class="font-footer">
-      <small id="fontCatalogNote">日本語フォント一覧を読み込んでいます…</small>
-      <button type="button" id="fontReset">既定に戻す</button>
-    </div>
-    <div style="margin-top: 8px; padding: 8px 12px; border-radius: 6px; background: var(--panel); display: flex; align-items: center; gap: 8px;">
-      <span id="fontcachestats" style="flex: 1;">フォントのキャッシュ：確認中…</span>
-      <button type="button" id="fontcacheclear">キャッシュを消す</button>
-    </div>
-  </fieldset>
-
-  <fieldset>
-    <legend>調査用のログ</legend>
-    <label><input type="checkbox" name="debugLog" id="debugLog"> ログを残す（ページ・拡張機能の内部処理・モデルの出来事を時刻付きで記録する）</label>
-    <small>翻訳が遅い・止まるときにオンにして同じ操作をし、「ログを保存」したファイルを確認してください。記録はこのブラウザーの中だけにあり、
-      ブラウザーを閉じるか拡張機能を読み込み直すと消えます。ページの文は先頭60字だけを残します。</small>
-    <div id="logbox" style="margin-top: 8px; display: flex; gap: 8px; align-items: center;">
-      <span id="logcount" style="flex: 1;"></span>
-      <button id="logsave">ログを保存</button>
-      <button id="logclear">消去</button>
-    </div>
-  </fieldset>
-
-<fieldset><legend>Mockingwordについて</legend><p>Built with PLaMo</p><p><small>個人開発の非公式ソフトウェアです。Preferred Networksとは関係ありません。PLaMo™はPreferred Networksの商標です。</small></p><p><a href="privacy.html" target="_blank">プライバシーポリシー</a> · <a href="licenses.html" target="_blank">ライセンスと利用条件</a> · <a href="https://github.com/kagerouttepaso/Mockingword-browser/issues" target="_blank" rel="noreferrer">問い合わせ</a></p></fieldset>
+  <main>
+    <section class="settings-section">
+      <h2>基本の翻訳設定</h2>
+      <div class="settings-content basic-settings">
+        <fieldset>
+          <legend>訳文の言語</legend>
+          <select name="target" id="target" aria-label="訳文の言語"></select>
+          <br><small>ページと選択範囲の翻訳に使います。PDF 翻訳では初期値になります。ページは言語を変えてから Alt+T で訳し直せます。</small>
+        </fieldset>
+        <fieldset>
+          <legend>原文の言語（ページ翻訳）</legend>
+          <select name="source" id="source" aria-label="原文の言語（ページ翻訳）"></select>
+          <br><small>既定では段落ごとに言語を判定します。うまく訳せないページでは原文の言語を指定してください。</small>
+        </fieldset>
+        <fieldset id="form-fieldset">
+          <legend>訳文の文体</legend>
+          <label><input type="radio" name="form" value="polite"> です・ます</label>
+          <label><input type="radio" name="form" value="plain"> だ・である</label>
+        </fieldset>
+        <fieldset>
+          <legend>ページ表示</legend>
+          <label><input type="radio" name="mode" value="trans"> 訳文だけ（原文と置き換える）</label>
+          <label><input type="radio" name="mode" value="both"> 原文と訳文を並べる</label>
+          <small>Alt+T で原文と選んだ表示を切り替えます。</small>
+        </fieldset>
+        <fieldset>
+          <legend>画面の色</legend>
+          <select id="theme" name="theme" aria-label="画面の色">
+            <option value="system">端末に合わせる</option>
+            <option value="light">ライト（さえずりの紙）</option>
+            <option value="dark">ダーク（夜の鳥）</option>
+          </select>
+        </fieldset>
+        <fieldset>
+          <legend>翻訳モデル</legend>
+          <label><input type="radio" name="model" value="0.8B"> 0.8B（既定、高速、約 570 MB）</label>
+          <label><input type="radio" name="model" value="2B"> 2B（高精度、約 1.8 GB）</label>
+          <small>2B は 0.8B の約3倍の時間がかかります。モデルは初回に取得します。</small>
+        </fieldset>
+        <fieldset class="full-width">
+          <legend>選択範囲の翻訳</legend>
+          <label><input type="checkbox" name="selectionIcon"> 文章を選んだときに翻訳アイコンを表示する</label>
+          <small>アイコンは入力欄や訳文の言語の文章を選んだときには表示されません。右クリックからも翻訳できます。</small>
+        </fieldset>
+      </div>
+    </section>
+    <section class="settings-section" id="native-section" hidden>
+      <h2>ネイティブ実行（Windows）</h2>
+      <div class="settings-content">
+        <label><input type="checkbox" id="nativeHelper"> 同じPCに導入したヘルパーで翻訳を高速化する</label>
+        <p><small>許可してオンにすると、同じ PC のヘルパーに原文を渡します。ヘルパーが使えないとき、動作モードが CPU のとき、速度の測定時はブラウザー内で翻訳します。</small></p>
+        <div class="tune-box">
+          <div><span id="native-state" role="status"></span><br><small id="native-detail"></small></div>
+          <span class="buttons"><button id="native-reload" hidden>今すぐ再読み込み</button><button id="native-check" disabled>接続を確認</button></span>
+        </div>
+        <p><small id="native-route"></small> <small id="native-reason"></small></p>
+        <progress id="native-progress" aria-label="モデルの準備" aria-describedby="native-progress-text" hidden></progress>
+        <small id="native-progress-text"></small>
+        <p id="native-update-row" hidden><small id="native-available"></small> <button id="native-update" hidden>更新を開始</button></p>
+        <p id="native-notice" role="status"></p>
+        <div class="settings-actions">
+          <a id="native-download" target="_blank" rel="noreferrer">インストーラーをダウンロード</a>
+          <a id="native-releases" target="_blank" rel="noreferrer">リリース一覧（SHA-256 確認）</a>
+        </div>
+        <p><small>公開された SHA-256 と照合してから実行してください。署名がないため、Windows SmartScreen の警告が出ることがあります。照合済みのファイルを実行する場合は「詳細情報」→「実行」を選びます。組織の設定で実行できない場合は、ブラウザー内で翻訳できます。</small></p>
+      </div>
+    </section>
+    <details class="settings-section">
+      <summary>見た目・フォント</summary>
+      <div class="settings-content">
+        <section id="font-fieldset">
+          <h3>ページ翻訳の日本語フォント</h3>
+          <small id="font-ja-only" hidden>訳文の言語が日本語のときだけ使います。今の訳文の言語では、訳文は元のページのフォントで表示します。</small>
+          <label class="inline"><input type="checkbox" id="pageFontsEnabled"> 元のページの雰囲気に合わせて日本語フォントを切り替える</label>
+          <br><small>見出しの等幅フォントや本文のサンセリフ・明朝・丸ゴシックを自動判定し、英数字は元サイトのフォントを残したまま日本語だけ雰囲気の近い書体にします。選んだフォントは初回だけ jsDelivr（Fontsource）から取得してブラウザー内にキャッシュします。</small>
+          <div id="fontRows" class="font-rows"></div>
+          <div class="font-footer">
+            <small id="fontCatalogNote">日本語フォント一覧を読み込んでいます…</small>
+            <button type="button" id="fontReset">既定に戻す</button>
+          </div>
+        </section>
+      </div>
+    </details>
+    <details class="settings-section">
+      <summary>PC の性能調整</summary>
+      <div class="settings-content">
+        <section>
+          <p><small>性能の設定は PC ごとに保存します。設定を変えるとモデルを解放し、次に訳すときに読み込み直します。</small></p>
+          <h3>使う GPU</h3>
+          <div class="tune-box">
+            <span><span id="adapter" role="status">確かめています…</span><br><small id="gpunote"></small></span>
+            <span class="buttons"><button id="gpucheck">確かめ直す</button></span>
+          </div>
+          <small>単体GPU・外付けGPUで動かしたいとき：このブラウザーが使う GPU は、ブラウザーの外で決まり、拡張機能からは選べません。次のどちらかをしてブラウザーを再起動し、「確かめ直す」を押してください。</small>
+          <ol class="gpu-steps">
+            <li><small>Windows の設定（システム → ディスプレイ → グラフィックス）で、このブラウザーに「高パフォーマンス」か、使う GPU を選ぶ</small> <button id="opengraphics">設定を開く</button></li>
+            <li><small><code id="flagurl"></code> を Enabled にする</small> <button id="openflags">開く</button></li>
+          </ol>
+          <fieldset>
+            <legend>動作モード</legend>
+            <label><input type="radio" name="device" value="auto"> 自動（GPU が使えれば GPU、使えない・計算が止まったときは CPU）</label>
+            <label><input type="radio" name="device" value="gpu"> GPU（WebGPU）</label>
+            <label><input type="radio" name="device" value="cpu"> CPU</label>
+          </fieldset>
+          <h3>速さを測る</h3>
+          <div class="tune-box">
+            <span id="tunestate" role="status">「このPCに合わせる」を押すと、設定を変えながら同じ文章を訳して時間を比べ、速い設定を保存します（数分かかります。測っている間はPCを操作しないでください。0.8Bと2Bで合う値が違うので、モデルを替えたら合わせ直してください）。「今の設定で測る」は今の設定だけを測ります。</span>
+            <span class="buttons"><button id="tune">このPCに合わせる</button><button id="tunestop" hidden>途中でやめる</button><button id="speed">今の設定で測る</button></span>
+          </div>
+          <div class="table-scroll">
+            <table id="tunerows" hidden>
+              <thead><tr><th>設定</th><th>試験用の文章24件を訳す時間（キャッシュなし）</th><th>最初の1件</th><th>生成の速さ</th><th></th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <h3>細かい調整</h3>
+          <label class="inline">同時に翻訳する数 <select name="parallel" id="parallel"></select></label>
+          <br><small>ページの翻訳で、同時にモデルへ送る文章のまとめの数です。GPU の性能に余裕があるほど、多くすると全体が速くなります。多すぎると1件ずつが遅くなり、画面内が出るまでが延びます。</small>
+          <br><label class="inline">GPU へ一度に渡す量（ubatch） <select name="ubatch" id="ubatch"></select></label>
+          <br><small>原文を読み込むときに GPU へまとめて渡すトークン数です。単体GPUでは大きくすると速くなることがあり、内蔵GPUではメモリーを多く使うだけのことがあります。</small>
+          <br><label class="inline">CPU のスレッド数 <select name="threads" id="threads"></select></label>
+          <br><small>このPCは論理コア <span id="cores"></span> 個です。CPU で動かすとき（自動で CPU になったときを含む）に使います。</small>
+        </section>
+      </div>
+    </details>
+    <details class="settings-section">
+      <summary>ストレージとメモリー</summary>
+      <div class="settings-content">
+        <section>
+          <h3>メモリーの解放</h3>
+          <label class="inline">使わない時間が
+            <select name="idleMinutes" id="idleMinutes">
+              <option value="5">5分</option>
+              <option value="10">10分</option>
+              <option value="30">30分</option>
+              <option value="60">60分</option>
+              <option value="0">（解放しない）</option>
+            </select>
+            続いたら、モデルを解放する</label>
+          <small>解放した後は、次に訳すときに読み込み直します。</small>
+          <div id="status" class="tune-box"><span role="status">確認中…</span><button id="unload">今すぐ解放</button></div>
+        </section>
+        <section>
+          <h3>ブラウザー内モデルの管理</h3>
+          <div id="model-files"></div>
+          <button id="model-files-refresh" type="button">容量を再確認</button>
+          <p id="model-files-status" role="status">保存状況を確認しています…</p>
+        </section>
+        <section>
+          <h3>翻訳のキャッシュ</h3>
+          <div id="cache" class="tune-box">
+            <span id="cachestats" role="status">翻訳のキャッシュ：確認中…</span>
+            <button id="cacheclear" aria-label="訳文のキャッシュを消す">キャッシュを消す</button>
+          </div>
+          <small>翻訳のキャッシュは、一度訳した文と訳文の組です。同じ文はモデルを使わずすぐ出します。最大2万件で、超えると古く使ったものから消します。</small>
+        </section>
+        <section>
+          <h3>フォントのキャッシュ</h3>
+          <div class="tune-box">
+            <span id="fontcachestats" role="status">フォントのキャッシュ：確認中…</span>
+            <button type="button" id="fontcacheclear" aria-label="フォントのキャッシュを消す">キャッシュを消す</button>
+          </div>
+        </section>
+      </div>
+    </details>
+    <details class="settings-section">
+      <summary>調査・情報</summary>
+      <div class="settings-content">
+        <section>
+          <h3>調査用のログ</h3>
+          <label><input type="checkbox" name="debugLog" id="debugLog"> ログを残す（ページ・拡張機能の内部処理・モデルの出来事を時刻付きで記録する）</label>
+          <small>翻訳が遅い・止まるときにオンにして同じ操作をし、「ログを保存」したファイルを確認してください。記録はこのブラウザーの中だけにあり、
+            ブラウザーを閉じるか拡張機能を読み込み直すと消えます。ページの文は先頭60字だけを残します。</small>
+          <div id="logbox" class="tune-box">
+            <span id="logcount"></span>
+            <button id="logsave">ログを保存</button>
+            <button id="logclear">消去</button>
+          </div>
+        </section>
+        <section>
+          <h3>Mockingwordについて</h3>
+          <p>バージョン <span data-app-version></span> · Built with PLaMo</p>
+          <p><small>個人開発の非公式ソフトウェアです。Preferred Networksとは関係ありません。PLaMo™はPreferred Networksの商標です。</small></p>
+          <p><a href="privacy.html" target="_blank">プライバシーポリシー</a> · <a href="licenses.html" target="_blank">ライセンスと利用条件</a> · <a href="https://github.com/kagerouttepaso/Mockingword-browser/issues" target="_blank" rel="noreferrer">問い合わせ</a></p>
+        </section>
+      </div>
+    </details>
+  </main>
   <script src="options.js" type="module"></script>
 </body>
 </html>

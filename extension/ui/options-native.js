@@ -1,5 +1,5 @@
 import { MSG } from '../shared/messages.js';
-import { HELPER_RELEASES, NATIVE_PERMISSION } from '../shared/native-settings.js';
+import { HELPER_INSTALLER, HELPER_RELEASES, NATIVE_PERMISSION } from '../shared/native-settings.js';
 
 const $ = (id) => document.getElementById(id);
 const send = (type, extra) => chrome.runtime.sendMessage({ type, ...extra });
@@ -33,10 +33,11 @@ export function initNativeOptions() {
       preparing: 'モデルを準備しています…',
       unavailable: '未導入、または接続できません',
     };
-    $('native-state').textContent = !result.enabled ? 'オフ（ブラウザー内で翻訳）'
+    const state = !result.enabled ? 'オフ（ブラウザー内で翻訳）'
       : !result.authorized ? '権限がありません（ブラウザー内で翻訳）'
       : result.reloadRequired ? '権限の反映待ち（再読み込みが必要です）'
       : phases[result.phase] ?? phases.idle;
+    if ($('native-state').textContent !== state) $('native-state').textContent = state;
     $('native-detail').textContent = toggle.checked
       ? [result.helperVersion && 'バージョン ' + result.helperVersion, result.gpuName && 'GPU ' + result.gpuName].filter(Boolean).join(' · ')
       : '';
@@ -52,6 +53,7 @@ export function initNativeOptions() {
       $('native-progress-text').textContent = '';
     }
     $('native-available').textContent = result.update ? '新しいバージョン ' + result.update + ' があります。' : '';
+    $('native-update-row').hidden = !result.update;
     update.hidden = !result.update || !result.updater;
     update.disabled = busy;
   }
@@ -96,6 +98,7 @@ export function initNativeOptions() {
     const result = await send(MSG.NATIVE_UPDATE);
     notice.textContent = result?.ok ? 'アップデータを開きました。更新内容を確認してください。' : result?.error ?? 'アップデータを開けませんでした。';
   });
+  $('native-download').href = HELPER_INSTALLER;
   $('native-releases').href = HELPER_RELEASES;
   void render().catch(() => {});
   setInterval(() => { if (!document.hidden) void render().catch(() => {}); }, 1000);

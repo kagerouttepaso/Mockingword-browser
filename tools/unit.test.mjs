@@ -20,7 +20,14 @@ import { copyModel, createNativeEngine, frameFits, parseHello } from '../extensi
 import { openNativeConnection } from '../extension/background/native-connection.js';
 import { listenForTranslations } from '../extension/background/translation-ports.js';
 import { checkNativeUpdate } from '../extension/background/native-updates.js';
-import { HELPER_RELEASES } from '../extension/shared/native-settings.js';
+import {
+  buildAllowOriginCmdScript,
+  buildAllowOriginCommand,
+  buildResetOriginsCommand,
+  HELPER_RELEASES,
+  isLocalExtensionId,
+  STORE_EXTENSION_ID,
+} from '../extension/shared/native-settings.js';
 import { canUnloadModel, describeStatus } from '../extension/shared/settings.js';
 import { MODEL_CHUNK_SIZE, MODELS } from '../extension/shared/models.js';
 import { modelFiles } from '../extension/offscreen/model-files.js';
@@ -956,4 +963,20 @@ test('v1 の基本翻訳はロードを共有し、ヘルパーの同時実行�
   assert.deepEqual(results.map(({ text }) => text), ['訳文', '訳文']);
   assert.deepEqual(streams, [['訳', '訳文'], ['訳', '訳文']]);
   connection.close();
+});
+
+test('ローカル読み込み拡張 ID の判定と許可スクリプト生成はストア版と不正値を除外する', () => {
+  const localId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  assert.equal(isLocalExtensionId(STORE_EXTENSION_ID), false);
+  assert.equal(isLocalExtensionId(localId), true);
+  assert.equal(isLocalExtensionId('invalid-id'), false);
+  assert.equal(isLocalExtensionId('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;'), false);
+  assert.equal(buildAllowOriginCommand(STORE_EXTENSION_ID), null);
+  assert.equal(buildAllowOriginCmdScript('bad'), null);
+  assert.match(buildAllowOriginCommand(localId), new RegExp(`--allow-origin ${localId}$`));
+  assert.match(buildResetOriginsCommand(), /--reset-origins$/);
+  const script = buildAllowOriginCmdScript(localId);
+  assert.ok(script.includes('MockingwordUpdater.exe'));
+  assert.ok(script.includes(`--allow-origin ${localId}`));
+  assert.ok(script.includes('\r\n'));
 });

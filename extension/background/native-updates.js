@@ -1,8 +1,10 @@
 // GitHub Releases の安定版から Velopack の Windows 用フィードを探す。
 import { HELPER_RELEASES } from '../shared/native-settings.js';
 
-const CACHE_KEY = 'nativeHelperUpdate';
+const CACHE_KEY = 'nativeHelperWinUpdate';
 const api = HELPER_RELEASES.replace('https://github.com/', 'https://api.github.com/repos/');
+const appId = 'MockingwordHelper';
+const feedName = 'releases.win.json';
 let checking;
 
 function stableVersion(version) {
@@ -33,17 +35,20 @@ export function checkNativeUpdate(force = false) {
     const result = { checkedAt: Date.now(), version: cached?.version ?? null };
     try {
       const signal = AbortSignal.timeout(10_000);
-      const releases = await getJson(api + '?per_page=30', signal);
-      const feed = releases.filter((release) => !release.draft && !release.prerelease)
-        .flatMap((release) => release.assets)
-        .find((asset) => /^releases\.(?:win(?:-x64)?|stable)\.json$/.test(asset.name)
-          && asset.browser_download_url?.startsWith(HELPER_RELEASES + '/download/'));
+      // Velopack 1.2.161 の GithubSource と同じ範囲から、win チャンネルのフィードをすべて読む。
+      const releases = await getJson(api + '?per_page=10&page=1', signal);
       result.version = null;
-      if (feed) {
+      for (const release of releases.filter((item) => !item.draft && !item.prerelease)
+        .sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at))) {
+        const feed = release.assets.find((asset) => asset.name?.toLowerCase() === feedName
+          && asset.browser_download_url?.startsWith(HELPER_RELEASES + '/download/'));
+        if (!feed) continue;
         const { Assets } = await getJson(feed.browser_download_url, signal);
         for (const asset of Assets) {
           const version = stableVersion(asset.Version);
-          if (asset.Type === 'Full' && version && (!result.version || newerVersion(version, result.version))) result.version = version;
+          if (asset.PackageId === appId && asset.Type === 'Full' && version && (!result.version || newerVersion(version, result.version))) {
+            result.version = version;
+          }
         }
       }
     } catch {

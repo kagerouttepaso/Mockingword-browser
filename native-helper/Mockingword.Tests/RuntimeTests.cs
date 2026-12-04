@@ -102,6 +102,43 @@ public sealed class RuntimeTests
     }
 
     [Fact]
+    public async Task CancelledStartupBlocksNextPrepareUntilTheStartedProcessExits()
+    {
+        using var cancel = new CancellationTokenSource();
+        var factory = new FakeFactory { DelayFirstExit = true, OnFirstStart = () => cancel.Cancel() };
+        await using var runtime = new RuntimeManager(factory);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            runtime.PrepareAsync(Settings, Open, default, cancel.Token));
+        var first = factory.Server;
+        await first.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var next = runtime.PrepareAsync(Settings, token =>
+        {
+            opened.SetResult();
+            return Open(token);
+        }, default, default);
+        try
+        {
+            var completed = await Task.WhenAny(opened.Task, Task.Delay(100));
+            Assert.NotSame(opened.Task, completed);
+        }
+        finally { first.Exit(); }
+        await next.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotSame(first, factory.Server);
+    }
+
+    [Theory]
+    [InlineData("  Vulkan2: Intel(R) Arc(TM) (8192 MiB, 6000 MiB free)", "Vulkan2", "Intel(R) Arc(TM)")]
+    [InlineData("  CUDA0: A GPU (8192 MiB, 6000 MiB free)", null, null)]
+    public void ParsesTheSelectedVulkanDevicesName(string line, string? id, string? name)
+    {
+        var device = LlamaFactory.ParseVulkanDevice(line);
+        Assert.Equal(id, device?.Id);
+        Assert.Equal(name, device?.Name);
+    }
+
+    [Fact]
     public void IdleUsesMonotonicClockAndStartsAgainAfterActivity()
     {
         var clock = new TestClock();
@@ -147,10 +184,12 @@ internal sealed class FakeFactory : IInferenceFactory
     public FakeServer Server { get; private set; } = null!;
     public bool DelayFirstExit { get; init; }
     public string? Delta { get; init; }
+    public Action? OnFirstStart { get; init; }
     public Task<IInferenceServer> StartAsync(RuntimeSettings settings, string modelPath, CancellationToken cancellation)
     {
         var first = Server is null;
         Server = new FakeServer(DelayFirstExit && first, Delta);
+        if (first) OnFirstStart?.Invoke();
         return Task.FromResult<IInferenceServer>(Server);
     }
 }
@@ -165,6 +204,7 @@ internal sealed class FakeServer(bool delayExit, string? delta) : IInferenceServ
     private bool hideEvidence;
     public int Started => Volatile.Read(ref started);
     public Task Exited => exited.Task;
+    public string GpuName => "Test Vulkan GPU";
     public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource RecoveryProbe { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

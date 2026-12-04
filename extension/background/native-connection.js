@@ -40,9 +40,9 @@ export function openNativeConnection(port, onClose) {
       if (type === 'result') request.finish(null, data);
       else if (type === 'error' && typeof data.code === 'string') request.finish(new NativeError(data.code));
       else {
-        const progress = request.onProgress?.(type, data);
-        if (progress === true) request.refresh();
-        else if (progress !== null) throw new NativeError('invalid_response');
+        const advanced = request.onProgress?.(type, data);
+        if (advanced === true) request.refresh();
+        else if (advanced !== null) throw new NativeError('invalid_response');
       }
     } catch (e) {
       close(e);
@@ -52,9 +52,10 @@ export function openNativeConnection(port, onClose) {
   function request(type, data, { signal, onProgress, silence = 5000, total = silence } = {}) {
     if (closed) return Promise.reject(closed);
     if (signal?.aborted) return Promise.reject(signal.reason);
-    const id = ++sequence;
+    const id = sequence + 1;
     const message = { v: 1, id, type, data };
     if (!frameFits(message)) return Promise.reject(new NativeError('frame_limit'));
+    sequence = id;
     return new Promise((resolve, reject) => {
       const timeout = () => close(new NativeError('timeout'));
       const deadline = setTimeout(timeout, total);

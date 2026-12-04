@@ -10,6 +10,7 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
     Func<bool> openUpdater, string version, TimeProvider? time = null)
 {
     private const int RequestLimit = 64;
+    private const int RequestIdRangeLimit = 1024;
     private const int InputBudget = 4 * 1024 * 1024;
     private readonly TimeProvider clock = time ?? TimeProvider.System;
     private readonly IdleTimer idle = new(time ?? TimeProvider.System);
@@ -17,9 +18,10 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
     private readonly CancellationTokenSource stopWriter = new();
     private readonly object gate = new();
     private readonly Dictionary<long, Pending> requests = [];
-    private readonly HashSet<long> seen = [];
+    private readonly List<(long First, long Last)> seen = [];
     private Outbox outbox = null!;
     private int inputBytes;
+    private int aborts;
     private bool handshaken;
 
     public async Task RunAsync(CancellationToken shutdown = default)
@@ -81,7 +83,7 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
         {
             if (stopping.IsCancellationRequested)
                 return;
-            if (!seen.Add(request.Id))
+            if (!RememberId(request.Id))
                 throw new FrameException(ErrorCode.InvalidRequest);
             if (!handshaken)
             {
@@ -103,8 +105,13 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
             {
                 if (!TryText(request.Data, "uploadId", out var uploadId))
                     Post(Response.Error(request.Id, ErrorCode.InvalidRequest));
+                else if (aborts >= RequestLimit)
+                    Post(Response.Error(request.Id, ErrorCode.Busy));
                 else
-                    _ = Task.Run(() => AbortAsync(request.Id, uploadId));
+                {
+                    aborts++;
+                    _ = AbortAsync(request.Id, uploadId);
+                }
                 return;
             }
             if (requests.Count >= RequestLimit || inputBytes + bytes > InputBudget)
@@ -117,11 +124,36 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
             var pending = new Pending(request.Id, bytes, clock.GetTimestamp(), stopping.Token);
             requests.Add(request.Id, pending);
             inputBytes += bytes;
-            if (request.Type is "runtime.prepare" or "complete")
+            if (request.Type is "runtime.prepare" or "model.delete" or "complete")
                 _ = ProcessAsync(request, pending);
             else
                 _ = Task.Run(() => ProcessAsync(request, pending));
         }
+    }
+
+    private bool RememberId(long id)
+    {
+        // 欠番や順不同を受け入れつつ、連続する ID は一つの範囲で保持する。
+        int next = seen.FindIndex(range => range.Last >= id);
+        if (next < 0) next = seen.Count;
+        if (next < seen.Count && seen[next].First <= id)
+            return false;
+        bool joinsPrevious = next > 0 && seen[next - 1].Last + 1 == id;
+        bool joinsNext = next < seen.Count && id + 1 == seen[next].First;
+        if (joinsPrevious && joinsNext)
+        {
+            seen[next - 1] = (seen[next - 1].First, seen[next].Last);
+            seen.RemoveAt(next);
+        }
+        else if (joinsPrevious)
+            seen[next - 1] = (seen[next - 1].First, id);
+        else if (joinsNext)
+            seen[next] = (id, seen[next].Last);
+        else if (seen.Count < RequestIdRangeLimit)
+            seen.Insert(next, (id, id));
+        else
+            return false;
+        return true;
     }
 
     private static bool TryIdleMinutes(JsonElement data, out int minutes) =>
@@ -153,6 +185,14 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { Post(Response.Error(id, ErrorCode.ModelUnavailable)); }
+        finally
+        {
+            lock (gate)
+            {
+                aborts--;
+                idle.Check(IsBusy());
+            }
+        }
     }
 
     private async Task ProcessAsync(Request request, Pending pending)
@@ -205,11 +245,11 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
         Response Invalid() => Response.Error(id, ErrorCode.InvalidRequest);
         Response State(string state, string? uploadId = null, long? offset = null) =>
             Response.Create(id, "result", new ModelState(state, uploadId, offset), ProtocolJson.Default.ModelState);
-        void Progress(long loaded, long total)
+        void Progress(string stage, long loaded, long total)
         {
             lock (gate)
                 if (!pending.Terminal && !stopping.IsCancellationRequested)
-                    outbox.TryPost(Framing.Encode(Response.Create(id, "progress", new ProgressData(loaded, total),
+                    outbox.TryPost(Framing.Encode(Response.Create(id, "progress", new ProgressData(loaded, total, stage),
                         ProtocolJson.Default.ProgressData)), control: false);
         }
 
@@ -251,8 +291,8 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
 
             case "model.delete":
                 if (!TryHash(data, out var hash)) return Invalid();
-                await runtime.ReleaseModelAsync(hash, token);
-                await models.DeleteAsync(hash, token);
+                await runtime.DeleteModelAsync(hash,
+                    (release, cancellation) => models.DeleteAsync(hash, release, cancellation), token);
                 return Response.Result(id);
 
             case "runtime.prepare":
@@ -264,7 +304,7 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
                     var lease = await models.OpenVerifiedAsync(hash, cancellation);
                     return new RuntimeModel(lease.Path, lease);
                 }, clock.GetElapsedTime(pending.Received), token);
-                return Response.Create(id, "result", new RuntimeData(loaded.Id, loaded.Parallel, loaded.LoadMs),
+                return Response.Create(id, "result", new RuntimeData(loaded.Id, loaded.Parallel, loaded.LoadMs, loaded.GpuName),
                     ProtocolJson.Default.RuntimeData);
 
             case "complete":
@@ -317,7 +357,7 @@ public sealed class NativeHost(Stream input, Stream output, ModelStore models, R
 
     private void Post(Response reply) => outbox.TryPost(Framing.Encode(reply), control: true);
 
-    private bool IsBusy() => requests.Count != 0 || models.HasUploads || runtime.IsBusy;
+    private bool IsBusy() => requests.Count != 0 || aborts != 0 || models.HasUploads || runtime.IsBusy;
 
     private async Task WatchIdleAsync()
     {

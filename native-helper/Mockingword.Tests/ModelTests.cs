@@ -10,7 +10,7 @@ public sealed class ModelTests
     internal const string ModelUrl = "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/e10c327b7a7ce84ffc427cb4b09360b781429fda/plamo-3-translate-0.8b-Q4_K_M.gguf";
     internal static ModelSpec Spec(byte[] body) =>
         new("0.8B", new Uri(ModelUrl), body.Length, Convert.ToHexStringLower(SHA256.HashData(body)));
-    private static void Progress(long _, long __) { }
+    private static void Progress(string _, long __, long ___) { }
 
     [Fact]
     public async Task UploadVerifiesAndAtomicallyCommits_WithLeaseAndDeletion()
@@ -29,7 +29,7 @@ public sealed class ModelTests
             Path.Combine(scratch.Path, model.Sha256 + ".gguf")));
         Assert.Null((await store.BeginAsync(model, Progress, default, default)).UploadId);
         var lease = await store.OpenVerifiedAsync(model.Sha256, default);
-        var deletion = store.DeleteAsync(model.Sha256, default);
+        var deletion = store.DeleteAsync(model.Sha256, _ => Task.CompletedTask, default);
         Assert.False(deletion.IsCompleted);
         lease.Dispose();
         await deletion.WaitAsync(TimeSpan.FromSeconds(3));
@@ -107,12 +107,30 @@ public sealed class ModelTests
         if (valid)
         {
             var progress = new List<long>();
-            Assert.True(await store.EnsureAsync(model, true, (loaded, _) => progress.Add(loaded), default));
+            Assert.True(await store.EnsureAsync(model, true, (_, loaded, _) => progress.Add(loaded), default));
             Assert.Equal(new long[] { 2 }, progress);
         }
         else
             await Assert.ThrowsAsync<ModelException>(() => store.EnsureAsync(model, true, Progress, default));
         Assert.Equal(valid ? 2 : 1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task CorruptModelReportsVerificationAndDownloadAsSeparateStages()
+    {
+        using var scratch = new Scratch();
+        using var http = new HttpClient(new DownloadHandler(new Uri("https://cdn-lfs.hf.co/asset")));
+        await using var store = new ModelStore(scratch.Path, http);
+        var model = Spec([7, 8]);
+        var path = Path.Combine(scratch.Path, model.Sha256 + ".gguf");
+        await File.WriteAllBytesAsync(path, [0, 0]);
+        var progress = new List<(string Stage, long Loaded, long Total)>();
+
+        Assert.True(await store.EnsureAsync(model, true, (stage, loaded, total) =>
+            progress.Add((stage, loaded, total)), default));
+
+        Assert.Equal([("verify", 2L, 2L), ("download", 2L, 2L)], progress);
+        Assert.Equal(new byte[] { 7, 8 }, await File.ReadAllBytesAsync(path));
     }
 
     private sealed class DownloadHandler(Uri target) : HttpMessageHandler

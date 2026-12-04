@@ -8,7 +8,7 @@ import { clear as clearCache, stats as cacheStats } from '../core/cache.js';
 import { clearFontCache, fontCacheStats, getFontCatalog, loadPageFont } from '../core/fonts.js';
 import { migrate, settings } from './config.js';
 import { listenForTranslations, unloadTranslations } from './translation-ports.js';
-import { checkNative, nativeLoaded, nativeStatus, openNativeUpdate, setUpNative } from './native.js';
+import { checkNative, nativeModelStatus, nativeStatus, openNativeUpdate, setUpNative } from './native.js';
 import { normalizeTarget } from '../shared/languages.js';
 import { MODELS } from '../shared/models.js';
 import { addLog, clearLogs, logs } from './logs.js';
@@ -152,7 +152,7 @@ const handlers = {
     return { ok: true };
   },
   async [MSG.STATUS](_message, _sender, options) {
-    return { ok: true, ...(await status()), nativeLoaded: nativeLoaded(), model: options.model, idleMinutes: options.idleMinutes, lastUse: await lastUse() };
+    return { ok: true, ...(await status()), ...nativeModelStatus(), model: options.model, idleMinutes: options.idleMinutes, lastUse: await lastUse() };
   },
   async [MSG.GPU_CHECK]() {
     // 速さの調整の途中は、推論エンジンをもう1つ起動して測定に混ざらないよう、確かめない。

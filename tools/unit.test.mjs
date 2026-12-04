@@ -5,7 +5,7 @@ import { pageReadable, runaway, splitLong, untranslated, worthSelection, worthTr
 import { layout } from '../extension/pdf/layout.js';
 import { classifyFontFamily, DEFAULT_PAGE_FONTS, fontFileSpec, normalizePageFonts, pickFontWeights } from '../extension/shared/fonts.js';
 import { translateBatch } from '../extension/core/translator.js';
-import { cancel, CancelledError, complete, configureNative, forget, NativeFallback, streamPartial } from '../extension/core/engine.js';
+import { cancel, CancelledError, complete, configureNative, forget, NativeFallback, streamPartial, withBrowserReleased } from '../extension/core/engine.js';
 import { decode, encode, previewLine, remainingSource } from '../extension/shared/markup.js';
 import { LOG_SOURCE, MSG, TRANSLATION_PORT } from '../extension/shared/messages.js';
 import { paragraphGeometry, planParagraph } from '../extension/pdf/plan.js';
@@ -18,6 +18,10 @@ import { adapterLabel, chosenAdapter, distinctAdapters, isEngineCrash, parseGpuR
 import { createSlots } from '../extension/shared/slots.js';
 import { copyModel, createNativeEngine, frameFits, parseHello } from '../extension/core/native.js';
 import { openNativeConnection } from '../extension/background/native-connection.js';
+import { listenForTranslations } from '../extension/background/translation-ports.js';
+import { checkNativeUpdate } from '../extension/background/native-updates.js';
+import { HELPER_RELEASES } from '../extension/shared/native-settings.js';
+import { canUnloadModel, describeStatus } from '../extension/shared/settings.js';
 import { MODEL_CHUNK_SIZE, MODELS } from '../extension/shared/models.js';
 import { modelFiles } from '../extension/offscreen/model-files.js';
 import { requestTranslation } from '../extension/shared/translation-request.js';
@@ -608,7 +612,180 @@ test('Native Messaging はエスケープ後の UTF-8 本文が 1,000,000 バイ
   const connection = openNativeConnection(port, () => {});
   await assert.rejects(connection.request(frame.type, frame.data), { code: 'frame_limit' });
   assert.deepEqual(sent, []);
+  const hello = connection.request('hello', {});
+  assert.equal(sent[0].id, 1);
+  port.receive({ v: 1, id: 1, type: 'result', data: {} });
+  await hello;
   connection.close();
+});
+
+test('最後の翻訳ポートの切断後、同じ試行へ再接続すると処理終了を待たずに取消を受け取る', async (t) => {
+  let connect;
+  const oldChrome = globalThis.chrome;
+  t.after(() => { globalThis.chrome = oldChrome; });
+  globalThis.chrome = {
+    runtime: { id: 'extension', onConnect: { addListener(fn) { connect = fn; } } },
+    offscreen: { hasDocument: async () => false },
+  };
+  const work = Promise.withResolvers();
+  let runs = 0;
+  listenForTranslations((_message, _sender, _key, publish) => {
+    runs++;
+    publish({ type: MSG.TRANSLATION_ACCEPTED });
+    return work.promise;
+  });
+  const operation = { documentId: 'document', id: 'operation', attempt: 1 };
+  const attach = (updates) => {
+    const port = { ...fakePort((data) => updates.push(data)), name: TRANSLATION_PORT,
+      sender: { id: 'extension', documentId: 'sender' } };
+    connect(port);
+    port.receive({ type: MSG.TRANSLATE_ONE, operation });
+    return port;
+  };
+  const first = [];
+  attach(first).lose();
+  assert.equal(first[0].type, MSG.TRANSLATION_ACCEPTED);
+  const resumed = [];
+  const port = attach(resumed);
+  assert.deepEqual(resumed, [{ ok: false, cancelled: true, operation }]);
+  work.resolve({ ok: true });
+  await new Promise(setImmediate);
+  assert.equal(resumed.length, 1);
+  assert.equal(runs, 1);
+  port.lose();
+});
+
+test('破損モデルの再取得は照合から取得に切り替わった後も無応答期限を更新する', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const port = fakePort((message) => sent.push(message));
+  const connection = openNativeConnection(port, () => {});
+  connection.hello = { maxParallel: 16 };
+  t.after(() => connection.close());
+  const model = MODELS['0.8B'];
+  const seen = [];
+  const native = createNativeEngine({
+    connect: () => connection, files: { withCopy: async () => false },
+    withBrowserReleased: (_signal, prepare) => prepare(), report: (data) => seen.push([data.stage, data.loaded]),
+    prepared() {},
+  });
+  const task = native({ model: model.name, parallel: 1, ubatch: 512, prompt: 'Text' }, new AbortController().signal, () => {});
+  const reply = (type, data) => port.receive({ v: 1, id: sent.at(-1).id, type, data });
+  await new Promise(setImmediate);
+  reply('result', { state: 'uploadRequired' });
+  await new Promise(setImmediate);
+  assert.equal(sent.at(-1).data.source, 'download');
+  reply('progress', { stage: 'verify', loaded: model.size, total: model.size });
+  t.mock.timers.tick(30_000);
+  reply('progress', { stage: 'download', loaded: 1, total: model.size });
+  t.mock.timers.tick(30_000);
+  reply('progress', { stage: 'download', loaded: 2, total: model.size });
+  reply('progress', { stage: 'verify', loaded: model.size, total: model.size });
+  assert.deepEqual(seen, [['verify', model.size], ['download', 1], ['download', 2]]);
+  reply('result', { state: 'ready' });
+  await new Promise(setImmediate);
+  reply('result', { runtimeId: 'runtime', parallel: 1, loadMs: 10 });
+  await new Promise(setImmediate);
+  reply('result', { completionTokens: 1, genMs: 1 });
+  assert.equal((await task).ok, true);
+});
+
+test('ネイティブのモデル準備中は新規ブラウザーロードを待たせる', async (t) => {
+  const oldChrome = globalThis.chrome;
+  t.after(() => { globalThis.chrome = oldChrome; });
+  const events = [];
+  const browserWork = Promise.withResolvers();
+  const prepare = Promise.withResolvers();
+  let document = true;
+  globalThis.chrome = {
+    offscreen: {
+      hasDocument: async () => document,
+      closeDocument: async () => { events.push('close'); document = false; },
+      createDocument: async () => { events.push('create'); document = true; },
+    },
+    runtime: { sendMessage: async ({ requestId }) => {
+      events.push(requestId);
+      if (requestId === 'old') await browserWork.promise;
+      return { ok: true };
+    } },
+  };
+  const old = complete('Text', { requestId: 'old' });
+  const native = withBrowserReleased(new AbortController().signal, () => {
+    events.push('prepare');
+    return prepare.promise;
+  });
+  const next = complete('Text', { requestId: 'next' });
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ['old']);
+  browserWork.resolve();
+  await old;
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ['old', 'close', 'prepare']);
+  prepare.resolve();
+  await Promise.all([native, next]);
+  assert.deepEqual(events, ['old', 'close', 'prepare', 'create', 'next']);
+});
+
+test('ネイティブの起動時間は状態に保持し、翻訳には各要求が準備を待った時間だけを渡す', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const startup = Promise.withResolvers();
+  const states = [];
+  const connection = {
+    hello: { maxParallel: 16 }, signal: new AbortController().signal,
+    async request(type) {
+      if (type === 'model.ensure') return { state: 'ready' };
+      if (type === 'runtime.prepare') return startup.promise;
+      assert.equal(type, 'complete');
+      return { completionTokens: 1, genMs: 1 };
+    },
+  };
+  const native = createNativeEngine({
+    connect: () => connection, withBrowserReleased: (_signal, prepare) => prepare(),
+    report() {}, prepared: (data) => states.push(data),
+  });
+  const run = () => native({ model: '0.8B', parallel: 1, ubatch: 512, prompt: 'Text' },
+    new AbortController().signal, () => {});
+  const first = run();
+  await new Promise(setImmediate);
+  now = 90;
+  const joined = run();
+  await new Promise(setImmediate);
+  now = 100;
+  startup.resolve({ runtimeId: 'runtime', parallel: 1, loadMs: 80, gpuName: 'Vulkan GPU' });
+  assert.equal((await first).loadMs, 100);
+  assert.equal((await joined).loadMs, 10);
+  assert.equal((await run()).loadMs, 0);
+  assert.equal(states[0].loadMs, 80);
+  const status = { nativeRuntime: states[0] };
+  assert.equal(describeStatus(status), '0.8B を読み込み済み（ネイティブ・GPU：Vulkan GPU・同時1件）');
+  assert.equal(canUnloadModel(status), true);
+  assert.equal(canUnloadModel({ nativeLoading: true }), true);
+  assert.equal(canUnloadModel({ nativeRuntime: null }), false);
+});
+
+test('ヘルパーの更新確認は最新10リリースの安定版から win フィードをすべて調べる', async (t) => {
+  const oldChrome = globalThis.chrome;
+  t.after(() => { globalThis.chrome = oldChrome; });
+  globalThis.chrome = { storage: { local: { get: async () => ({}), set: async () => {} } } };
+  const calls = [];
+  const feed = (tag, name = 'releases.win.json') => ({ name, browser_download_url: HELPER_RELEASES + '/download/' + tag + '/' + name });
+  const recent = feed('v1'), earlier = feed('v2', 'Releases.Win.json');
+  const asset = (version, extra = {}) => ({ PackageId: 'MockingwordHelper', Type: 'Full', Version: version, ...extra });
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(url);
+    if (url === recent.browser_download_url) return { ok: true, json: async () => ({ Assets: [asset('1.0.0'), asset('9.0.0', { PackageId: 'Other' })] }) };
+    if (url === earlier.browser_download_url) return { ok: true, json: async () => ({ Assets: [asset('2.0.0'), asset('3.0.0-beta'), asset('4.0.0', { Type: 'Delta' })] }) };
+    assert.match(url, /\?per_page=10&page=1$/);
+    return { ok: true, json: async () => [
+      { assets: [earlier], published_at: '2026-12-01' },
+      { assets: [feed('preview')], prerelease: true, published_at: '2026-12-04' },
+      { assets: [recent, feed('v1', 'releases.stable.json')], published_at: '2026-12-03' },
+      { assets: [feed('other', 'releases.win-x64.json')], published_at: '2026-12-02' },
+    ] };
+  });
+  assert.equal((await checkNativeUpdate(true)).version, '2.0.0');
+  assert.deepEqual(calls.slice(1), [recent.browser_download_url, earlier.browser_download_url]);
 });
 
 test('Native Messaging v1 は旧 hello の基本機能を使い、必要な任意機能がなければ生成を送らない', async () => {
@@ -766,7 +943,7 @@ test('v1 の基本翻訳はロードを共有し、ヘルパーの同時実行�
   const loaded = [];
   const completeNative = createNativeEngine({
     connect: async () => connection,
-    beforePrepare: async () => {},
+    withBrowserReleased: (_signal, prepare) => prepare(),
     prepared: (runtime) => loaded.push(runtime),
   });
   const streams = [[], []];

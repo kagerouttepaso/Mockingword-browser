@@ -7,7 +7,7 @@ public sealed record RuntimeSettings(string Sha256, int Parallel, int Ubatch)
     public int SlotCount => Parallel + 1;
 }
 public sealed record RuntimeModel(string Path, IDisposable Lease);
-public sealed record RuntimeInfo(string Id, int Parallel, long LoadMs);
+public sealed record RuntimeInfo(string Id, int Parallel, long LoadMs, string? GpuName);
 public sealed record Generation(string Prompt, int MaxTokens, double Temperature, string[] Stop, bool CachePrompt);
 public sealed record GenerationDelta(string Text, int? CompletionTokens);
 public sealed record GenerationResult(int? PromptTokens, int? CompletionTokens, long GenMs);
@@ -20,6 +20,7 @@ public sealed class ContextFullException : Exception;
 public interface IInferenceServer : IAsyncDisposable
 {
     Task Exited { get; }
+    string? GpuName { get; }
     void Stop();
     Task<SlotState> SlotAsync(int slot, CancellationToken cancellation);
     Task<int> CountTokensAsync(string prompt, CancellationToken cancellation);
@@ -83,12 +84,14 @@ public sealed class RuntimeManager(IInferenceFactory factory, TimeProvider? time
                 {
                     var server = await factory.StartAsync(settings, model.Path, token);
                     var info = new RuntimeInfo(Guid.NewGuid().ToString("N"), settings.Parallel,
-                        (long)(clock.GetElapsedTime(start) + elapsed).TotalMilliseconds);
+                        (long)(clock.GetElapsedTime(start) + elapsed).TotalMilliseconds, server.GpuName);
                     session = new Session(settings, info, server, model.Lease);
                     lock (gate)
                     {
-                        token.ThrowIfCancellationRequested();
                         current = session;
+                        if (token.IsCancellationRequested)
+                            session.Accepting = false;
+                        token.ThrowIfCancellationRequested();
                     }
                     _ = MonitorExitAsync(session);
                     return info;
@@ -220,21 +223,27 @@ public sealed class RuntimeManager(IInferenceFactory factory, TimeProvider? time
         session.Stop();
     }
 
-    public async Task ReleaseModelAsync(string sha256, CancellationToken cancellation)
+    public async Task DeleteModelAsync(string sha256, Func<Func<CancellationToken, Task>, CancellationToken, Task> delete,
+        CancellationToken cancellation)
     {
         await transitions.WaitAsync(cancellation);
         try
         {
-            Session? old;
-            lock (gate)
+            await Task.Yield();
+            // 同じ順序で実行状態の排他とモデルファイルのロックを取る。
+            await delete(async token =>
             {
-                old = current;
-                if (old?.Settings.Sha256 != sha256)
-                    return;
-                old.Accepting = false;
-                old.Stop();
-            }
-            await old.Shutdown.WaitAsync(cancellation);
+                Session? old;
+                lock (gate)
+                {
+                    old = current;
+                    if (old?.Settings.Sha256 != sha256)
+                        return;
+                    old.Accepting = false;
+                    old.Stop();
+                }
+                await old.Shutdown.WaitAsync(token);
+            }, cancellation);
         }
         finally { transitions.Release(); }
     }

@@ -1,6 +1,6 @@
 // ツールバーのボタンを押したときのメニュー。ページの翻訳・表示の切り替え・テキスト翻訳・モデルの切り替えと解放・設定。
 // ページへの差し込みはService Workerが行う（メニューを開いたタブには activeTab の権限が付く）。
-import { DEFAULTS, MODEL_LABELS, describeStatus } from '../shared/settings.js';
+import { DEFAULTS, MODEL_LABELS, canUnloadModel, describeStatus } from '../shared/settings.js';
 import { MSG } from '../shared/messages.js';
 
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -65,10 +65,10 @@ unload.onclick = async () => {
 async function render() {
   const s = await send({ type: MSG.STATUS });
   document.getElementById('status').textContent = describeStatus(s);
+  unload.disabled = !canUnloadModel(s);
   const native = await send({ type: MSG.NATIVE_STATUS }).catch(() => null);
   const update = document.getElementById('native-update-available');
   update.hidden = !native?.update;
   update.textContent = native?.update ? 'ネイティブヘルパーの更新があります（' + native.update + '）。設定から更新できます。' : '';
-  unload.disabled = !s?.loaded && !s?.loading && !native?.runtime && native?.phase !== 'preparing';
 }
 render();

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Mockingword.Windows;
 using Velopack;
+using Velopack.Logging;
 using Velopack.Sources;
 
 namespace Mockingword.Installer;
@@ -9,6 +10,7 @@ namespace Mockingword.Installer;
 internal static partial class Program
 {
     private const string ReleaseSource = "https://github.com/kagerouttepaso/Mockingword-browser";
+    private const string ReleaseChannel = "win";
     private const string Title = "Mockingword の更新";
 
     internal static int Main(string[] args)
@@ -27,7 +29,8 @@ internal static partial class Program
         {
             bool restarted = false;
             BuildApp(maintenance, args).OnRestarted(_ => restarted = true).Run();
-            var updates = new UpdateManager(new GithubSource(ReleaseSource, null, prerelease: false));
+            var updates = new UpdateManager(new StableGithubSource(),
+                new UpdateOptions { ExplicitChannel = ReleaseChannel });
             if (!updates.IsInstalled || updates.AppId != Installation.AppId)
             {
                 Show("公式のインストーラーからネイティブヘルパーをインストールしてください。");
@@ -88,6 +91,20 @@ internal static partial class Program
             return 1;
         }
         finally { updater.ReleaseMutex(); }
+    }
+
+    private sealed class StableGithubSource() : GithubSource(ReleaseSource, null, prerelease: false)
+    {
+        public override async Task<VelopackAssetFeed> GetReleaseFeed(IVelopackLogger logger, string? appId,
+            string channel, Guid? stagingId = null, VelopackAsset? latestLocalRelease = null)
+        {
+            var feed = await base.GetReleaseFeed(logger, appId, channel, stagingId, latestLocalRelease);
+            return new VelopackAssetFeed
+            {
+                Assets = feed.Assets.Where(asset => asset.PackageId == Installation.AppId &&
+                    !asset.Version.IsPrerelease).ToArray()
+            };
+        }
     }
 
     private static bool IsFastHook(string[] args) => args.Length >= 2 &&

@@ -8,6 +8,15 @@ import { chunk, splitLong, untranslated } from '../shared/text.js';
 /** 長い1段落はこの字数ごとに文の切れ目で分けて訳す。 */
 const LONG_TEXT = 1200;
 
+/** 同じリクエストの生成をすべて待つ。途中の失敗で残りの生成より先に取り消しの記録を消さない。 */
+async function collectTranslations(promises) {
+  const replies = await Promise.allSettled(promises);
+  return replies.map((r) => {
+    if (r.status === 'rejected') throw r.reason;
+    return r.value;
+  });
+}
+
 /** 原文の並びのうち、キャッシュにある訳を返す（無いものは null）。ページが訳し始める前に、キャッシュの分をまとめて置き換えるため。 */
 export async function lookupCached(texts, options) {
   return (await lookup(texts.map((t) => cacheKey(t, options)))).map((v) => v ?? null);
@@ -26,7 +35,7 @@ export async function translateText(text, options, stats = null) {
   const sep = parts.length > 1 ? ' ' : '';
   // onText：訳文の途中（片ごとの途中をつないだもの）を受け取る（テキスト翻訳の逐次表示）。
   const live = parts.map(() => '');
-  const out = await Promise.all(parts.map(async (part, k) => {
+  const out = await collectTranslations(parts.map(async (part, k) => {
     const onPartial = options.onText ? (t) => { live[k] = t; options.onText(live.filter(Boolean).join(sep)); } : undefined;
     // 分割した段落の途中表示には先頭の片を使う。後の片が先にできても文頭から順に表示する。
     const r = await complete(part, { ...options, onPartial, pageRows: k === 0 ? options.pageRows : undefined });
@@ -90,7 +99,7 @@ export async function translateBatch(texts, options) {
     redo.push(...pending);
   }
   if (redo.length && options.onPreview) options.onPreview(redo.map((i) => ({ i, text: '', complete: false })));
-  for (const i of redo) await one(i, !!options.onPreview);
+  await collectTranslations(redo.map((i) => one(i, !!options.onPreview)));
   return { results, stats };
 }
 

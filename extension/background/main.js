@@ -63,7 +63,7 @@ const handlers = {
     try {
       const options = withTarget(await settings(), message);
       await markUse();
-      const r = await translateBatch(message.texts, { ...options, requestId, onPreview });
+      const r = await translateBatch(message.texts, { ...options, requestId, onPreview, pageBatch: true });
       addLog(LOG_SOURCE.background, '完了', { requestId, ms: Date.now() - t0, requests: r.stats.requests, fallback: r.stats.fallback });
       await markUse();
       return { ok: true, model: options.model, ...r };

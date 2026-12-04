@@ -1,6 +1,6 @@
 // PCの性能に合わせる速さの調整。設定画面の「このPCに合わせる」「今の設定で測る」から使う。
-// 同じ量の文章（ページの翻訳と同じ形のバッチ24、キャッシュなし）を、設定を変えて読み込み直したモデルで訳し、かかった時間を比べる。
-// キャッシュ（core/cache.js）は通さず、モデルへ直接リクエストる。設計は docs/03_翻訳コア.md「PCに合わせる調整」。
+// 同じ文章を、設定を変えて読み込み直したモデルで訳し、かかった時間を比べる。
+// 訳文のキャッシュを通さず、モデルへ直接リクエストする。設計は docs/03_翻訳コア.md「PCに合わせる調整」。
 
 import { complete, status, unload } from '../core/engine.js';
 import { LOG_SOURCE, MSG } from '../shared/messages.js';
@@ -20,15 +20,18 @@ const SAMPLE = [
   ['The restaurant serves traditional dishes from the region.', 'Reservations are recommended for groups of six or more.', 'The hotel offers free breakfast and a shuttle service.', 'Check-in starts at three in the afternoon.'],
   ['The battery lasts about twelve hours on a single charge.', 'Use only the cable that came with the product.', 'Keep the device away from water and direct sunlight.', 'The warranty covers manufacturing defects for one year.'],
   ['The city plans to build a new library near the station.', 'Volunteers are needed to help clean the park on Sunday.', 'The festival attracts thousands of visitors every summer.', 'Local farmers sell fresh fruit at the weekend market.'],
-].map((lines) => lines.join('\n'));
+];
 
 /**
- * 1回に測るバッチ。SAMPLE の行を組み替えて24バッチにする（i 番目の j 行目は (i + j*k) 番目の SAMPLE の j 行目、k = floor(i/8)）。
- * 24 は比べる同時実行数（2・3・4・6・8）のどれでも割り切れるので、どの同時実行数でも最後の巡に端数が出ない。8バッチだと8本だけが1巡で終わり、
- * 3本・6本は端数の巡で不利になっていた（2026-11-10、docs/09「同時実行数の上限」）。すべて別の文なので、キャッシュも効かない。
+ * SAMPLE の行を組み替え、毎回同じ順序でバッチを作る。通常の24バッチは2・3・4・6・8本で割り切れる。
+ * 同時実行数で割り切れる長さにすると、負荷が均等な場合でも最後に少数だけを訳す巡が生じる偏りを避けられる。
  */
-const LINES = SAMPLE.map((s) => s.split('\n'));
-const WORK = Array.from({ length: 24 }, (_, i) => LINES[i % 8].map((_, j) => LINES[(i + j * Math.floor(i / 8)) % 8][j]).join('\n'));
+const WORK_COUNT = 24;
+function workload(count) {
+  const n = SAMPLE.length;
+  return Array.from({ length: count }, (_, i) =>
+    SAMPLE[i % n].map((_, j) => SAMPLE[(i + j * Math.floor(i / n)) % n][j]).join('\n'));
+}
 
 let running = null;
 /** 調整の途中か（試している間は、設定の書き換えでモデルを解放しない）。 */
@@ -42,31 +45,42 @@ function progress(data) {
 /** 測る回数。1回は数秒なので、中央値を取ってばらつきを抑える。 */
 const ROUNDS = 3;
 
-/** バッチ（既定は WORK の24）を parallel 本ずつ同時に訳す1回分。全体の時間と、最初のバッチが返るまでの時間（画面内の目安）を返す。 */
-async function round(options, work = WORK) {
+/** バッチを parallel 本ずつ同時に訳す1回分。全体の時間と、最初のバッチが返るまでの時間（画面内の目安）を返す。 */
+async function round(options, parallel, work) {
   const queue = [...work];
   let tokens = 0;
   let first = 0;
   const t0 = performance.now();
   const worker = async () => {
     while (queue.length) {
-      const r = await complete(queue.shift(), options);
+      const r = await complete(queue.shift(), options).catch((e) => {
+        queue.length = 0; // 計測を打ち切る。送信済みのバッチは次の設定へ切り替える前に待つ。
+        throw e;
+      });
       first ||= performance.now() - t0;
       tokens += r.tokens ?? r.text.length;
     }
   };
-  await Promise.all(Array.from({ length: Math.min(options.parallel, work.length) }, worker));
+  const replies = await Promise.allSettled(Array.from({ length: parallel }, worker));
+  const failed = replies.find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
   return { ms: performance.now() - t0, first, tokens };
 }
 
 const median = (a) => [...a].sort((x, y) => x - y)[a.length >> 1];
+
+function requireConfig(s, device, parallel) {
+  if (s.device !== device || s.parallel !== parallel) {
+    throw new Error(`指定の動作モード・同時実行数で測れませんでした（実際は ${s.device?.toUpperCase() ?? '不明'}・同時${s.parallel ?? '?'}件）。`);
+  }
+}
 
 /**
  * 1つの設定で測る。読み込みと、同時に訳す形での1回目は時間に含めない。
  * 読み込み直した直後の1回目は、まとめて計算する形の GPU の準備が混ざって1〜2割遅い（2026-11-09、RTX 4060 で同時4本が3.1〜3.5秒、続けて測ると2.7秒）。
  * そのあと ROUNDS 回測って中央値を取り、ばらつき（最大と最小の差÷中央値）も返す。
  */
-async function measure(input) {
+async function measure(input, count, expectedDevice) {
   // 同じ文章を繰り返すので、キャッシュ（読み込み済みの原文）を切り、毎回原文を読み込ませる（実際のページと同じ条件）。
   // キャッシュありでは検証環境Bの同時8本・8バッチが2.3秒、キャッシュなしでは3.9秒で、原文の読み込みの重さが比較から抜けていた（2026-11-10）。
   const options = { ...input, noCache: true };
@@ -74,14 +88,21 @@ async function measure(input) {
   await complete('Warm up the model.', options);
   const loadMs = Math.round(performance.now() - t0);
   const s = await status();
-  await round(options, SAMPLE); // ウォームアップは8バッチで足りる（GPU の準備が済めばよい）
+  if (expectedDevice) requireConfig(s, expectedDevice, input.parallel);
+  const parallel = s.parallel ?? options.parallel;
+  const batches = count ?? (WORK_COUNT % parallel === 0 ? WORK_COUNT : parallel * 2);
+  const work = workload(batches);
+  const warmup = workload(Math.max(SAMPLE.length, parallel));
+  await round(options, parallel, warmup);
   const rs = [];
-  for (let i = 0; i < ROUNDS && !running?.stop; i++) rs.push(await round(options));
+  for (let i = 0; i < ROUNDS && !running?.stop; i++) rs.push(await round(options, parallel, work));
   if (!rs.length) throw new Error('途中でやめました');
+  // 計測中に GPU が止まって CPU で再試行した場合も、その結果を GPU の候補から外す。
+  if (expectedDevice) requireConfig(await status(), expectedDevice, input.parallel);
   const ms = Math.round(median(rs.map((r) => r.ms)));
   const tokens = median(rs.map((r) => r.tokens));
   const spread = +((Math.max(...rs.map((r) => r.ms)) - Math.min(...rs.map((r) => r.ms))) / ms).toFixed(3);
-  return { device: s.device, adapter: s.adapter ?? null, threads: s.threads ?? null, loadMs, ms, firstMs: Math.round(median(rs.map((r) => r.first))), spread, tokens, tps: +((tokens / ms) * 1000).toFixed(1) };
+  return { device: s.device, adapter: s.adapter ?? null, threads: s.threads ?? null, parallel, batches, loadMs, ms, firstMs: Math.round(median(rs.map((r) => r.first))), spread, tokens, tps: +((tokens / ms) * 1000).toFixed(1) };
 }
 
 /**
@@ -102,6 +123,7 @@ function* candidates(base, device) {
 }
 
 const label = (o, device) => (device === 'cpu' ? `CPU ${o.threads}スレッド・同時${o.parallel}件` : `同時${o.parallel}件・ubatch ${o.ubatch}`);
+const fasterThan = (row, baseline) => row.ms < baseline.ms * (1 - Math.max(0.05, baseline.spread ?? 0));
 
 /** 今の設定で1回測る。 */
 export async function speedTest(options) {
@@ -110,7 +132,7 @@ export async function speedTest(options) {
   try {
     progress({ text: '今の設定で測っています…（モデルの読み込みを含め数十秒）' });
     const r = await measure(options);
-    const row = { ...r, parallel: options.parallel, ubatch: options.ubatch, label: label({ ...options, threads: r.threads }, r.device) };
+    const row = { ...r, ubatch: options.ubatch, label: label({ ...options, ...r }, r.device) };
     // 「このPCに合わせる」と同じ形の結果にし、設定画面は同じ表示で出す（違うのは行の数と、選んだ設定が無いことだけ）。
     const result = { at: Date.now(), kind: 'speed', model: options.model, device: r.device, adapter: r.adapter, rows: [row], chosen: null, stopped: false };
     await chrome.storage.local.set({ tuneResult: result });
@@ -135,24 +157,49 @@ export async function autoTune(options) {
     progress({ text: 'モデルを読み込み、GPU か CPU かを確かめています…', rows });
     await complete('Warm up the model.', base);
     const device = (await status()).device;
+    const measureRow = async (c, count) => {
+      const name = label(c, device);
+      progress({ text: `${name} を測っています…（${count}バッチ）`, rows });
+      try {
+        const r = await measure(c, count, device);
+        return { ...r, ubatch: c.ubatch, threads: device === 'cpu' ? c.threads : null, label: name };
+      } catch (e) {
+        return { parallel: c.parallel, ubatch: c.ubatch, threads: c.threads, batches: count, label: name, error: e?.message ?? String(e) };
+      }
+    };
+    const extended = [];
     for (const c of candidates(base, device)) {
       if (running.stop) break;
-      const name = label(c, device);
-      progress({ text: `${name} を測っています…（${rows.length + 1}つ目）`, rows });
-      try {
-        const r = await measure(c);
-        rows.push({ ...r, parallel: c.parallel, ubatch: c.ubatch, threads: device === 'cpu' ? c.threads : null, label: name });
-      } catch (e) {
-        rows.push({ parallel: c.parallel, ubatch: c.ubatch, threads: c.threads, label: name, error: e?.message ?? String(e) });
+      if (WORK_COUNT % c.parallel) extended.push(c);
+      else {
+        rows.push(await measureRow(c, WORK_COUNT));
+        progress({ rows });
       }
-      progress({ rows });
     }
     const ok = rows.filter((r) => !r.error);
     let b = [...ok].sort((x, y) => x.ms - y.ms)[0];
     if (!b) throw new Error('どの設定でも測れませんでした。');
     // ばらつきで設定が毎回変わらないよう、既定の同時実行数より、5%と既定の測定のばらつきの大きい方を超えて速いときだけ切り替える。
     const base0 = ok.find((r) => r.parallel === LOCAL_DEFAULTS.parallel && (device !== 'cpu' || r.threads === b.threads));
-    if (base0 && b.ms > base0.ms * (1 - Math.max(0.05, base0.spread ?? 0))) b = base0;
+    if (base0 && !fasterThan(b, base0)) b = base0;
+    for (const c of extended) {
+      if (running.stop) break;
+      // 16本で最低2巡、かつ両方の設定で割り切れる最小のバッチ数（8本なら32、3・6本なら48）。
+      let count = c.parallel * 2;
+      while (count % b.parallel) count += c.parallel;
+      const challenger = await measureRow(c, count);
+      rows.push(challenger);
+      progress({ rows });
+      if (challenger.error || running.stop) continue;
+      const baseline = await measureRow({ ...base, parallel: b.parallel, ubatch: b.ubatch }, count);
+      if (baseline.error) rows.push(baseline);
+      else if (!running.stop) {
+        rows[rows.indexOf(b)] = baseline;
+        if (fasterThan(challenger, baseline)) b = challenger;
+        else b = baseline;
+      }
+      progress({ rows });
+    }
     const chosen = { parallel: b.parallel, ubatch: b.ubatch, ...(device === 'cpu' ? { threads: b.threads } : {}) };
     const result = { at: Date.now(), kind: 'tune', model: options.model, device, adapter: rows.find((r) => r.adapter)?.adapter ?? null, rows, chosen, stopped: running.stop };
     await chrome.storage.local.set({ ...chosen, tuneResult: result });

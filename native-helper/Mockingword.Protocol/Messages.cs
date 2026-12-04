@@ -28,7 +28,9 @@ public sealed record Response(int V, long Id, string Type, JsonElement Data)
 public sealed record ErrorData(string Code);
 public sealed record EmptyData;
 public sealed record HelloData(int V, string HelperVersion, int MaxParallel, string[] Capabilities);
-public sealed record ModelState(string State, string? UploadId = null, long? NextOffset = null);
+public sealed record ModelState(string State,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? UploadId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? NextOffset = null);
 public sealed record OffsetData(long NextOffset);
 public sealed record ProgressData(long Loaded, long Total);
 public sealed record RuntimeData(string RuntimeId, int Parallel, long LoadMs);

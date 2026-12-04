@@ -93,6 +93,7 @@ public sealed class ModelTests
 
     [Theory]
     [InlineData("https://cdn-lfs.hf.co/asset", true)]
+    [InlineData("https://us.aws.cdn.hf.co/asset", true)]
     [InlineData("https://cdn-lfs.hf.co.example.test/asset", false)]
     [InlineData("http://cdn-lfs.hf.co/asset", false)]
     public async Task DownloadChecksRedirectAndHash(string redirect, bool valid)

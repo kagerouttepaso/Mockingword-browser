@@ -19,7 +19,7 @@ public static partial class ModelSource
 
     internal static bool AllowsRedirect(Uri url) => IsHttps(url) && url.IdnHost is
         "huggingface.co" or "cdn-lfs.huggingface.co" or "cdn-lfs.hf.co" or "cdn-lfs-us-1.huggingface.co"
-        or "cas-bridge.xethub.hf.co" or "transfer.xethub.hf.co";
+        or "cas-bridge.xethub.hf.co" or "transfer.xethub.hf.co" or "us.aws.cdn.hf.co";
 
     private static bool IsHttps(Uri url) => url.IsAbsoluteUri && url.Scheme == "https" &&
         url.IsDefaultPort && url.UserInfo.Length == 0 && url.Fragment.Length == 0;

@@ -7,3 +7,6 @@ extension/local-config.json
 *.gguf
 .env
 .env.*
+
+native-helper/**/bin/
+native-helper/**/obj/

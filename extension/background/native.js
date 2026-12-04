@@ -1,0 +1,214 @@
+import { createNativeEngine, NativeError, parseHello } from '../core/native.js';
+import { configureNative, nativeModelFiles, releaseBrowser } from '../core/engine.js';
+import { NATIVE_PERMISSION } from '../shared/native-settings.js';
+import { openNativeConnection } from './native-connection.js';
+import { checkNativeUpdate, nativeUpdateStatus } from './native-updates.js';
+import { settings } from './config.js';
+
+const HOST = 'com.mockingword.helper';
+const BACKOFF = 'nativeHelperBackoff';
+const CONNECTION_FAILURES = new Set(['timeout', 'disconnected', 'invalid_response', 'invalid_hello', 'fatal', 'unsupported_version']);
+const reasons = {
+  disconnected: 'ネイティブヘルパーに接続できませんでした。',
+  disabled: 'ネイティブ実行の許可がありません。',
+  timeout: 'ネイティブヘルパーから期限内に応答がありませんでした。',
+  start_timeout: 'ネイティブヘルパーが期限内にモデルを読み込めませんでした。',
+  invalid_hello: 'ネイティブヘルパーのプロトコルに対応していません。',
+  capability_missing: 'ネイティブヘルパーに必要な機能がありません。',
+  frame_limit: '翻訳要求がネイティブヘルパーの通信サイズ上限を超えました。',
+  model_unavailable: 'ネイティブヘルパーでモデルを準備できませんでした。',
+  runtime_changed: 'ネイティブヘルパーで使うモデルの設定が切り替わりました。',
+  runtime_exited: 'ネイティブヘルパーの翻訳処理が終了しました。',
+  busy: 'ネイティブヘルパーの同時実行数が上限に達しました。',
+};
+
+let connection;
+let connecting;
+let users = 0;
+let revision = 0;
+let platform;
+let state = {};
+let backoff = chrome.storage.session.get(BACKOFF).then((value) => value[BACKOFF], () => null);
+
+function recordFailure() {
+  backoff = backoff.then(async (previous) => {
+    const delay = Math.min(300_000, (previous?.delay ?? 15_000) * 2);
+    const next = { delay, until: Date.now() + delay };
+    await chrome.storage.session.set({ [BACKOFF]: next }).catch(() => {});
+    return next;
+  });
+}
+
+function resetBackoff() {
+  backoff = backoff.then(async (previous) => {
+    if (previous) await chrome.storage.session.remove(BACKOFF).catch(() => {});
+    return null;
+  });
+}
+
+function reason(error) {
+  return reasons[error?.code] ?? 'ネイティブヘルパーで翻訳できませんでした。';
+}
+
+async function permission() {
+  platform ??= chrome.runtime.getPlatformInfo().then(({ os }) => os === 'win');
+  return await platform && await chrome.permissions.contains(NATIVE_PERMISSION);
+}
+
+async function allowed() {
+  return (await settings()).nativeHelper && await permission();
+}
+
+async function connect() {
+  if (connection?.hello) return connection;
+  connecting ??= (async () => {
+    const generation = revision;
+    if (!await allowed() || generation !== revision) throw new NativeError('disabled');
+    const { idleMinutes } = await settings();
+    if (generation !== revision) throw new NativeError('disabled');
+    let port;
+    try {
+      port = chrome.runtime.connectNative(HOST);
+    } catch {
+      recordFailure();
+      throw new NativeError('disconnected');
+    }
+    state = { ...state, phase: 'connecting', runtime: null };
+    const current = openNativeConnection(port, (error) => {
+      if (connection !== current) return;
+      connection = null;
+      state = { ...state, phase: CONNECTION_FAILURES.has(error.code) ? 'unavailable' : 'idle', runtime: null, progress: null };
+      if (CONNECTION_FAILURES.has(error.code)) {
+        state.reason = reason(error);
+        recordFailure();
+      }
+    });
+    connection = current;
+    try {
+      current.hello = parseHello(await current.request('hello', { idleMinutes }));
+    } catch (error) {
+      current.close(new NativeError(CONNECTION_FAILURES.has(error.code) ? error.code : 'invalid_hello'));
+      throw error;
+    }
+    state = { phase: 'connected', helperVersion: current.hello.helperVersion,
+      gpuName: current.hello.gpuName, updater: current.hello.capabilities.has('update.open') };
+    void checkNativeUpdate().catch(() => {});
+    return current;
+  })().finally(() => (connecting = null));
+  return connecting;
+}
+
+function close(code = 'disabled') {
+  revision++;
+  connection?.close(new NativeError(code));
+}
+
+function markLoad() {
+  if (!state.runtime) state = { ...state, phase: 'preparing' };
+}
+
+const generate = createNativeEngine({
+  connect, files: nativeModelFiles, beforePrepare: releaseBrowser,
+  report: (progress) => { state = { ...state, phase: 'preparing', progress }; },
+  prepared: (runtime) => {
+    state = { ...state, phase: 'connected', runtime, progress: null, gpuName: runtime.gpuName ?? state.gpuName };
+  },
+});
+
+export function setUpNative() {
+  configureNative({
+    close,
+    reason(error) {
+      const message = reason(error);
+      state = { ...state, reason: message };
+      return message;
+    },
+    async available() {
+      return await permission().catch(() => false) && Date.now() >= ((await backoff)?.until ?? 0);
+    },
+    async complete(options, signal, partial) {
+      users++;
+      markLoad();
+      try {
+        const result = await generate(options, signal, partial);
+        resetBackoff();
+        state = { ...state, reason: null, runtimeFailure: false };
+        return result;
+      } catch (error) {
+        if (error.code === 'runtime_exited' || error.code === 'start_timeout') {
+          state = { ...state, runtime: null };
+          if (!state.runtimeFailure) {
+            state.runtimeFailure = true;
+            recordFailure();
+          }
+        }
+        throw error;
+      } finally {
+        if (--users === 0) {
+          state = { ...state, phase: connection?.hello ? 'connected' : state.phase, progress: null };
+          void (connecting ?? Promise.resolve()).then(closeWhenIdle, () => {});
+        }
+      }
+    },
+  });
+  chrome.permissions.onRemoved.addListener(({ permissions }) => {
+    if (permissions?.includes('nativeMessaging')) close();
+  });
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.nativeHelper?.newValue === false) close();
+    if (area === 'sync' && changes.idleMinutes && connection?.hello) {
+      const current = connection;
+      void settings().then(({ idleMinutes }) => current.request('configure', { idleMinutes })).catch(() => {});
+    }
+  });
+}
+
+export function nativeLoaded() { return !!state.runtime || users > 0; }
+
+export async function nativeStatus() {
+  const enabled = (await settings()).nativeHelper;
+  const authorized = await permission();
+  return {
+    ok: true, windows: await platform, enabled, authorized,
+    ...state,
+    update: enabled && authorized ? await nativeUpdateStatus(state.helperVersion) : null,
+  };
+}
+
+// 設定画面からの操作でだけ、新しく接続してインストール状態を調べる。
+function closeWhenIdle() {
+  if (!users && connection?.hello && !state.runtime) close('idle');
+}
+
+export async function checkNative(force) {
+  users++;
+  try {
+    if (!await allowed()) throw new NativeError('disabled');
+    await connect();
+  } catch (error) {
+    state = { ...state, phase: 'unavailable', reason: reason(error) };
+    return { ...await nativeStatus(), checked: false };
+  } finally {
+    users--;
+    closeWhenIdle();
+  }
+  const update = await checkNativeUpdate(force);
+  if (await allowed()) state = { ...state, reason: null };
+  return { ...await nativeStatus(), checked: true, updateError: update.error };
+}
+
+export async function openNativeUpdate() {
+  users++;
+  try {
+    if (!await allowed()) throw new NativeError('disabled');
+    const current = await connect();
+    if (!current.hello.capabilities.has('update.open')) throw new NativeError('capability_missing');
+    await current.request('update.open', {});
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: reason(error) };
+  } finally {
+    users--;
+    closeWhenIdle();
+  }
+}

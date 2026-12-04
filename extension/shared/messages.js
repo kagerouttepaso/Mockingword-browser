@@ -20,6 +20,14 @@ export const MSG = {
   // 画面（ui/）→ Service Worker
   STATUS: 'status', // → { loaded, loading, device, threads, adapter, gpu, fallback, parallel, ubatch, model, idleMinutes, lastUse }
   UNLOAD: 'unload',
+  MODEL_FILES: 'model-files',
+  MODEL_DELETE: 'model-delete',
+  MODEL_READ: 'model-read', // Offscreen Document 宛て。{ model, offset, size }
+  NATIVE_STATUS: 'native-status',
+  NATIVE_CHECK: 'native-check',
+  NATIVE_UPDATE: 'native-update',
+  TRANSLATION_ACCEPTED: 'translation-accepted',
+  TRANSLATION_RETRY: 'translation-retry',
   PAGE_ACTION: 'page-action', // { tabId, action: 'toggle'|'trans'|'orig'|'both'|'stop' }
   SWITCH_MODEL: 'switch-model', // { model, tabId }
   OPEN_TEXT: 'open-text',
@@ -67,7 +75,7 @@ export const MSG = {
 };
 
 export const OFFSCREEN = 'offscreen';
-export const PDF_BATCH_PORT = 'pdf-batch'; // 1バッチの依頼・途中表示・結果。切断で取り消す
+export const TRANSLATION_PORT = 'translation'; // 翻訳の依頼・途中表示・結果。切断で取り消す
 
 /** ページ側の調査用のログの頭。計測ツール（tools/page-replay.mjs・tools/bench.mjs）もこれで行を拾う（名前を変えたときにツールが黙って行を拾えなくなった。2026-11-16）。 */
 export const LOG_TAG = '[Mockingword]';

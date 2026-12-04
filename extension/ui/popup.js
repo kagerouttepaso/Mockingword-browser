@@ -65,6 +65,10 @@ unload.onclick = async () => {
 async function render() {
   const s = await send({ type: MSG.STATUS });
   document.getElementById('status').textContent = describeStatus(s);
-  unload.disabled = !s?.loaded && !s?.loading;
+  const native = await send({ type: MSG.NATIVE_STATUS }).catch(() => null);
+  const update = document.getElementById('native-update-available');
+  update.hidden = !native?.update;
+  update.textContent = native?.update ? 'ネイティブヘルパーの更新があります（' + native.update + '）。設定から更新できます。' : '';
+  unload.disabled = !s?.loaded && !s?.loading && !native?.runtime && native?.phase !== 'preparing';
 }
 render();

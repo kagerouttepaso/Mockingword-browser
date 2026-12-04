@@ -25,7 +25,7 @@ export const DEFAULT_PARALLEL = 8;
  * parallel：ページの翻訳で同時に計算する上限。モデルはこれより1本多く同時に計算できるように読み込み、1本を選択範囲・テキスト翻訳に空ける。
  * ubatch：原文を読み込むときに GPU へ一度に渡すトークン数（llama.cpp の n_ubatch）。大きいほど GPU を使い切れるが、メモリーを多く使う。
  */
-export const LOCAL_DEFAULTS = { device: 'auto', threads: 0, parallel: DEFAULT_PARALLEL, ubatch: 512 };
+export const LOCAL_DEFAULTS = { device: 'auto', threads: 0, parallel: DEFAULT_PARALLEL, ubatch: 512, nativeHelper: false };
 
 /**
  * 調整の選択肢。設定画面と、読み込むときの値の点検で使う。
@@ -44,6 +44,7 @@ export function normalizeLocal(s) {
     threads: Math.max(0, Number(s.threads) || 0),
     parallel: pick(s.parallel, PARALLEL_CHOICES, LOCAL_DEFAULTS.parallel),
     ubatch: pick(s.ubatch, UBATCH_CHOICES, LOCAL_DEFAULTS.ubatch),
+    nativeHelper: s.nativeHelper === true,
   };
 }
 

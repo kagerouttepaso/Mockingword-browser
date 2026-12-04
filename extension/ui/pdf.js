@@ -5,6 +5,7 @@
 import { MSG } from '../shared/messages.js';
 import { pdfFontOf, PDF_TARGETS } from '../shared/languages.js';
 import { describeStatus, fillTargets, LOCAL_DEFAULTS, normalizeLocal } from '../shared/settings.js';
+import { BROWSER_RETRY_NOTICE } from '../shared/translation-request.js';
 import { createPdfBatchRequests } from './pdf-batches.js';
 import { createOutline } from './pdf-outline.js';
 import { createOverlay } from './pdf-overlay.js';
@@ -256,7 +257,7 @@ function onWorkerMessage({ currentTarget: w, data: m }) {
     if (!running || stopping) return;
     batches.translate(m.texts, jobTarget, (lines) => {
       if (w === worker && running && !stopping) w.postMessage({ type: 'partial', id: m.id, lines });
-    }).then(
+    }, () => { status.textContent = BROWSER_RETRY_NOTICE; }).then(
       (results) => { if (w === worker && !stopping) w.postMessage({ type: 'translated', id: m.id, results }); },
       (e) => { if (w === worker && !stopping) w.postMessage({ type: 'translated', id: m.id, error: e.message }); },
     );

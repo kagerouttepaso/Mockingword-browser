@@ -3,6 +3,7 @@
 // 文体（です・ます／だ・である）は日本語へ訳すときだけ使い、設定と共有する。
 import { DEFAULTS, fillLanguages, fillTargets } from '../shared/settings.js';
 import { MSG } from '../shared/messages.js';
+import { BROWSER_RETRY_NOTICE, requestTranslation } from '../shared/translation-request.js';
 
 const $ = (id) => document.getElementById(id);
 const input = $('input');
@@ -35,7 +36,7 @@ updateSwap();
 /** 新しい依頼を出すたびに増やす。前の依頼の返事が後から届いても捨てる。 */
 let generation = 0;
 /** 訳している依頼の途中経過の番号。訳していなければ空。 */
-let stream = '';
+let request;
 let lastKey = '';
 
 async function translate() {
@@ -44,6 +45,7 @@ async function translate() {
   if (key === lastKey) return;
   lastKey = key;
   const mine = ++generation;
+  request?.cancel();
   if (!text) {
     setOutput('訳文がここに出ます', true);
     foot.textContent = '';
@@ -51,11 +53,23 @@ async function translate() {
   }
   foot.textContent = '翻訳中…';
   const t0 = performance.now();
-  // stream：Service Workerが訳文の途中と生成したトークン数を0.1秒おきに知らせてくる（下の onMessage）。ほかのテキスト翻訳のタブと混ざらない番号にする。
-  stream = `${Date.now()}-${mine}`;
-  const r = await chrome.runtime.sendMessage({ type: MSG.TRANSLATE_ONE, text, source: source.value, target: target.value, lines: true, stream }).catch((e) => ({ ok: false, error: e.message }));
+  request = requestTranslation((options) => chrome.runtime.connect(options), {
+    type: MSG.TRANSLATE_ONE, text, source: source.value, target: target.value, lines: true,
+  }, {
+    onProgress(message) {
+      if (message.text) setOutput(message.text, false);
+      const sec = message.genMs / 1000;
+      foot.textContent = '翻訳中… ' + message.tokens + 'トークン'
+        + (sec > 0.2 ? '・' + (message.tokens / sec).toFixed(1) + ' tok/s' : '');
+    },
+    onRetry() {
+      setOutput('', true);
+      foot.textContent = BROWSER_RETRY_NOTICE;
+    },
+  });
+  const r = await request.result;
   if (mine !== generation) return;
-  stream = '';
+  request = null;
   $('notice').textContent = '';
   if (r?.ok) {
     setOutput(r.text, false);
@@ -143,14 +157,6 @@ $('options').onclick = () => chrome.runtime.openOptionsPage();
 // 初回のモデルの取得・読み込みの進み具合（Service Workerから）。
 chrome.runtime.onMessage.addListener((message) => {
   if (message.type === MSG.NOTICE) $('notice').textContent = message.text;
-});
-
-// 訳文の途中。訳し終わるのを待たず、出てきた分から見せ、生成の速さ（トークン/秒）を下に出す。
-chrome.runtime.onMessage.addListener((message) => {
-  if (message.type !== MSG.TEXT_PARTIAL || !stream || message.stream !== stream) return;
-  if (message.text) setOutput(message.text, false);
-  const sec = message.genMs / 1000;
-  foot.textContent = `翻訳中… ${message.tokens}トークン` + (sec > 0.2 ? `・${(message.tokens / sec).toFixed(1)} tok/s` : '');
 });
 
 /** 選択範囲の訳の吹き出しから渡された文章を入れて訳す（Service Workerが storage.session に置く）。 */

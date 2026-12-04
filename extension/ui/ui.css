@@ -14,7 +14,7 @@ button.primary{background:var(--mw-primary);border-color:var(--mw-primary);color
 button.primary:hover:not(:disabled){background:var(--mw-primary);color:var(--mw-on-primary);filter:brightness(.94)}
 button.tonal{background:var(--mw-secondary-container);border-color:var(--mw-secondary-container);color:var(--mw-on-secondary-container)}
 button.tonal:hover:not(:disabled){background:var(--mw-secondary-container);color:var(--mw-on-secondary-container);filter:brightness(.95)}
-button:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--mw-primary);outline-offset:3px}
+button:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--mw-primary);outline-offset:3px}
 input[type=checkbox],input[type=radio]{accent-color:var(--mw-primary)}
 a{color:var(--mw-primary)}
 textarea,input{caret-color:var(--mw-primary)}
@@ -27,13 +27,6 @@ body.mw-popup{width:340px;padding:18px;max-height:600px;overflow-y:auto}
 .mw-popup h1.brand{font-size:21px;margin:0 0 18px}
 .mw-popup .row{gap:8px}.mw-popup .stack{gap:8px}.mw-popup hr{margin:16px 0}
 .mw-popup #status{margin-top:12px;margin-bottom:12px}
-body.mw-settings{margin:32px auto;max-width:780px;padding:0 24px 40px}
-.mw-settings h1.brand{margin:0 0 18px}
-.mw-settings fieldset{border:1px solid var(--line);background:var(--mw-surface-container-low);border-radius:20px;padding:16px 20px 20px;margin-bottom:20px;min-width:0}
-.mw-settings legend{font-weight:600;color:var(--mw-primary);padding:0 8px;font-size:15px}
-.mw-settings label{padding:3px 0}.mw-settings h3{color:var(--mw-on-surface)}
-.mw-settings #status,.mw-settings .tune-box{border:1px solid var(--line);border-radius:12px;background:var(--mw-surface-container)}
-.mw-settings small{color:var(--mw-on-surface-variant)}
 body.mw-text{padding:24px}
 .mw-text header{margin-bottom:20px;gap:12px}
 .mw-text h1.brand{font-size:22px}
@@ -52,4 +45,3 @@ body.mw-text{padding:24px}
 .mw-text .pane-head{flex-wrap:wrap}.mw-text .pane-head .grow{min-width:120px}
 
 .app-version{font-size:11px;font-weight:400;letter-spacing:0;color:var(--mw-on-surface-variant);white-space:nowrap}
-.mw-settings .gpu-steps{margin:4px 0 8px;padding-left:22px}.mw-settings .gpu-steps li{margin:4px 0}.mw-settings .gpu-steps button{margin-left:6px}

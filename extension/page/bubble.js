@@ -3,11 +3,15 @@
 import { isRtl, langTag } from '../shared/languages.js';
 import { MSG } from '../shared/messages.js';
 import { barMessage, barShown, clearBarNotice } from './bar.js';
-import { notify, send } from './state.js';
+import { notify } from './state.js';
+import { BROWSER_RETRY_NOTICE, requestTranslation } from '../shared/translation-request.js';
 
 let bubble = null;
+let request;
 
 function closeBubble() {
+  request?.cancel();
+  request = null;
   bubble?.remove();
   bubble = null;
 }
@@ -36,7 +40,10 @@ export async function translateSelection(fallbackText) {
   el.style.top = Math.min(top, window.innerHeight - 80) + 'px';
   el.style.left = Math.max(8, Math.min(left, window.innerWidth - 440)) + 'px';
   const t0 = performance.now();
-  const response = await send({ type: MSG.TRANSLATE_ONE, text }).catch((e) => ({ ok: false, error: e.message }));
+  request = requestTranslation((options) => chrome.runtime.connect(options), { type: MSG.TRANSLATE_ONE, text }, {
+    onRetry() { el.textContent = BROWSER_RETRY_NOTICE; },
+  });
+  const response = await request.result;
   clearNotice();
   if (bubble !== el) return; // 待つ間に閉じた・別の吹き出しを出した
   el.textContent = '';

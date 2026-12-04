@@ -277,7 +277,7 @@ export async function initFontOptions() {
 
   function applyEnabledState() {
     enabledBox.checked = current.enabled;
-    rowsRoot.classList.toggle('is-disabled', !current.enabled);
+    rowsRoot.inert = !current.enabled;
     if (current.enabled) {
       for (const cat of FONT_CATEGORIES) {
         if (current[cat.id]) ensurePreviewFont(current[cat.id]);

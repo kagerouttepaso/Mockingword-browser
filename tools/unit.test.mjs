@@ -5,9 +5,9 @@ import { pageReadable, runaway, splitLong, untranslated, worthSelection, worthTr
 import { layout } from '../extension/pdf/layout.js';
 import { classifyFontFamily, DEFAULT_PAGE_FONTS, fontFileSpec, normalizePageFonts, pickFontWeights } from '../extension/shared/fonts.js';
 import { translateBatch } from '../extension/core/translator.js';
-import { cancel, CancelledError, forget, streamPartial } from '../extension/core/engine.js';
+import { cancel, CancelledError, complete, configureNative, forget, NativeFallback, streamPartial, withBrowserReleased } from '../extension/core/engine.js';
 import { decode, encode, previewLine, remainingSource } from '../extension/shared/markup.js';
-import { LOG_SOURCE, MSG, PDF_BATCH_PORT } from '../extension/shared/messages.js';
+import { LOG_SOURCE, MSG, TRANSLATION_PORT } from '../extension/shared/messages.js';
 import { paragraphGeometry, planParagraph } from '../extension/pdf/plan.js';
 import { createPdfQueue } from '../extension/pdf/queue.js';
 import { createPdfBatchRequests } from '../extension/ui/pdf-batches.js';
@@ -15,7 +15,16 @@ import { createPages } from '../extension/ui/pdf-pages.js';
 import { createStore } from '../extension/ui/pdf-state.js';
 import { analyzeUx, dispatchDiagnostics, median } from './profile/replay-ux-analysis.mjs';
 import { adapterLabel, chosenAdapter, distinctAdapters, isEngineCrash, parseGpuReport } from '../extension/offscreen/gpu.js';
-import { createSlots } from '../extension/offscreen/slots.js';
+import { createSlots } from '../extension/shared/slots.js';
+import { copyModel, createNativeEngine, frameFits, parseHello } from '../extension/core/native.js';
+import { openNativeConnection } from '../extension/background/native-connection.js';
+import { listenForTranslations } from '../extension/background/translation-ports.js';
+import { checkNativeUpdate } from '../extension/background/native-updates.js';
+import { HELPER_RELEASES } from '../extension/shared/native-settings.js';
+import { canUnloadModel, describeStatus } from '../extension/shared/settings.js';
+import { MODEL_CHUNK_SIZE, MODELS } from '../extension/shared/models.js';
+import { modelFiles } from '../extension/offscreen/model-files.js';
+import { requestTranslation } from '../extension/shared/translation-request.js';
 
 const pdfParas = (...texts) => texts.map((text) => ({ text, plain: text, size: 12, lines: 1 }));
 
@@ -108,17 +117,18 @@ test('PDFの中止は未完了の全バッチを切断し、古い途中経過�
   const queue = createPdfQueue(new Map([[0, pdfParas('First paragraph.', 'Second paragraph.', 'Third paragraph.')]]));
   const requests = new Map();
   const cancelled = [];
+  let sequence = 0;
   const batches = createPdfBatchRequests(({ name }) => {
-    assert.equal(name, PDF_BATCH_PORT);
+    assert.equal(name, TRANSLATION_PORT);
     let listener, requestId;
     return {
       onMessage: { addListener(fn) { listener = fn; } },
       onDisconnect: { addListener() {} },
       disconnect() { cancelled.push(requestId); },
-      postMessage({ type, id, texts }) {
+      postMessage({ type, operation, texts }) {
         assert.equal(type, MSG.TRANSLATE_BATCH);
-        requestId = id;
-        requests.set(id, { texts, receive: listener });
+        requestId = ++sequence;
+        requests.set(requestId, { texts, receive: (message) => listener({ ...message, operation }) });
       },
     };
   });
@@ -575,4 +585,375 @@ test('推論エンジンの GPU の報告を読み、使っている GPU とブ�
   assert.equal(isEngineCrash(new Error('(ABORT) ')), true);
   assert.equal(isEngineCrash(new Error('wllama has crashed, please reload the module')), true);
   assert.equal(isEngineCrash(new Error('取り消し済み')), false);
+});
+
+function fakePort(onPost = () => {}) {
+  let receive;
+  let lost;
+  return {
+    onMessage: { addListener(fn) { receive = fn; } },
+    onDisconnect: { addListener(fn) { lost = fn; } },
+    postMessage: onPost,
+    disconnect() {},
+    receive(message) { receive(message); },
+    lose() { lost(); },
+  };
+}
+
+test('Native Messaging はエスケープ後の UTF-8 本文が 1,000,000 バイトなら送らない', async () => {
+  const frame = { v: 1, id: 1, type: 'complete', data: { prompt: '日本語😀\\n"\\\\' } };
+  const padding = 999_999 - Buffer.byteLength(JSON.stringify(frame));
+  frame.data.prompt += 'x'.repeat(padding);
+  assert.equal(frameFits(frame), true);
+  frame.data.prompt += 'x';
+  assert.equal(frameFits(frame), false);
+  const sent = [];
+  const port = fakePort((value) => sent.push(value));
+  const connection = openNativeConnection(port, () => {});
+  await assert.rejects(connection.request(frame.type, frame.data), { code: 'frame_limit' });
+  assert.deepEqual(sent, []);
+  const hello = connection.request('hello', {});
+  assert.equal(sent[0].id, 1);
+  port.receive({ v: 1, id: 1, type: 'result', data: {} });
+  await hello;
+  connection.close();
+});
+
+test('最後の翻訳ポートの切断後、同じ試行へ再接続すると処理終了を待たずに取消を受け取る', async (t) => {
+  let connect;
+  const oldChrome = globalThis.chrome;
+  t.after(() => { globalThis.chrome = oldChrome; });
+  globalThis.chrome = {
+    runtime: { id: 'extension', onConnect: { addListener(fn) { connect = fn; } } },
+    offscreen: { hasDocument: async () => false },
+  };
+  const work = Promise.withResolvers();
+  let runs = 0;
+  listenForTranslations((_message, _sender, _key, publish) => {
+    runs++;
+    publish({ type: MSG.TRANSLATION_ACCEPTED });
+    return work.promise;
+  });
+  const operation = { documentId: 'document', id: 'operation', attempt: 1 };
+  const attach = (updates) => {
+    const port = { ...fakePort((data) => updates.push(data)), name: TRANSLATION_PORT,
+      sender: { id: 'extension', documentId: 'sender' } };
+    connect(port);
+    port.receive({ type: MSG.TRANSLATE_ONE, operation });
+    return port;
+  };
+  const first = [];
+  attach(first).lose();
+  assert.equal(first[0].type, MSG.TRANSLATION_ACCEPTED);
+  const resumed = [];
+  const port = attach(resumed);
+  assert.deepEqual(resumed, [{ ok: false, cancelled: true, operation }]);
+  work.resolve({ ok: true });
+  await new Promise(setImmediate);
+  assert.equal(resumed.length, 1);
+  assert.equal(runs, 1);
+  port.lose();
+});
+
+test('破損モデルの再取得は照合から取得に切り替わった後も無応答期限を更新する', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const port = fakePort((message) => sent.push(message));
+  const connection = openNativeConnection(port, () => {});
+  connection.hello = { maxParallel: 16 };
+  t.after(() => connection.close());
+  const model = MODELS['0.8B'];
+  const seen = [];
+  const native = createNativeEngine({
+    connect: () => connection, files: { withCopy: async () => false },
+    withBrowserReleased: (_signal, prepare) => prepare(), report: (data) => seen.push([data.stage, data.loaded]),
+    prepared() {},
+  });
+  const task = native({ model: model.name, parallel: 1, ubatch: 512, prompt: 'Text' }, new AbortController().signal, () => {});
+  const reply = (type, data) => port.receive({ v: 1, id: sent.at(-1).id, type, data });
+  await new Promise(setImmediate);
+  reply('result', { state: 'uploadRequired' });
+  await new Promise(setImmediate);
+  assert.equal(sent.at(-1).data.source, 'download');
+  reply('progress', { stage: 'verify', loaded: model.size, total: model.size });
+  t.mock.timers.tick(30_000);
+  reply('progress', { stage: 'download', loaded: 1, total: model.size });
+  t.mock.timers.tick(30_000);
+  reply('progress', { stage: 'download', loaded: 2, total: model.size });
+  reply('progress', { stage: 'verify', loaded: model.size, total: model.size });
+  assert.deepEqual(seen, [['verify', model.size], ['download', 1], ['download', 2]]);
+  reply('result', { state: 'ready' });
+  await new Promise(setImmediate);
+  reply('result', { runtimeId: 'runtime', parallel: 1, loadMs: 10 });
+  await new Promise(setImmediate);
+  reply('result', { completionTokens: 1, genMs: 1 });
+  assert.equal((await task).ok, true);
+});
+
+test('ネイティブのモデル準備中は新規ブラウザーロードを待たせる', async (t) => {
+  const oldChrome = globalThis.chrome;
+  t.after(() => { globalThis.chrome = oldChrome; });
+  const events = [];
+  const browserWork = Promise.withResolvers();
+  const prepare = Promise.withResolvers();
+  let document = true;
+  globalThis.chrome = {
+    offscreen: {
+      hasDocument: async () => document,
+      closeDocument: async () => { events.push('close'); document = false; },
+      createDocument: async () => { events.push('create'); document = true; },
+    },
+    runtime: { sendMessage: async ({ requestId }) => {
+      events.push(requestId);
+      if (requestId === 'old') await browserWork.promise;
+      return { ok: true };
+    } },
+  };
+  const old = complete('Text', { requestId: 'old' });
+  const native = withBrowserReleased(new AbortController().signal, () => {
+    events.push('prepare');
+    return prepare.promise;
+  });
+  const next = complete('Text', { requestId: 'next' });
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ['old']);
+  browserWork.resolve();
+  await old;
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ['old', 'close', 'prepare']);
+  prepare.resolve();
+  await Promise.all([native, next]);
+  assert.deepEqual(events, ['old', 'close', 'prepare', 'create', 'next']);
+});
+
+test('ネイティブの起動時間は状態に保持し、翻訳には各要求が準備を待った時間だけを渡す', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const startup = Promise.withResolvers();
+  const states = [];
+  const connection = {
+    hello: { maxParallel: 16 }, signal: new AbortController().signal,
+    async request(type) {
+      if (type === 'model.ensure') return { state: 'ready' };
+      if (type === 'runtime.prepare') return startup.promise;
+      assert.equal(type, 'complete');
+      return { completionTokens: 1, genMs: 1 };
+    },
+  };
+  const native = createNativeEngine({
+    connect: () => connection, withBrowserReleased: (_signal, prepare) => prepare(),
+    report() {}, prepared: (data) => states.push(data),
+  });
+  const run = () => native({ model: '0.8B', parallel: 1, ubatch: 512, prompt: 'Text' },
+    new AbortController().signal, () => {});
+  const first = run();
+  await new Promise(setImmediate);
+  now = 90;
+  const joined = run();
+  await new Promise(setImmediate);
+  now = 100;
+  startup.resolve({ runtimeId: 'runtime', parallel: 1, loadMs: 80, gpuName: 'Vulkan GPU' });
+  assert.equal((await first).loadMs, 100);
+  assert.equal((await joined).loadMs, 10);
+  assert.equal((await run()).loadMs, 0);
+  assert.equal(states[0].loadMs, 80);
+  const status = { nativeRuntime: states[0] };
+  assert.equal(describeStatus(status), '0.8B を読み込み済み（ネイティブ・GPU：Vulkan GPU・同時1件）');
+  assert.equal(canUnloadModel(status), true);
+  assert.equal(canUnloadModel({ nativeLoading: true }), true);
+  assert.equal(canUnloadModel({ nativeRuntime: null }), false);
+});
+
+test('ヘルパーの更新確認は最新10リリースの安定版から win フィードをすべて調べる', async (t) => {
+  const oldChrome = globalThis.chrome;
+  t.after(() => { globalThis.chrome = oldChrome; });
+  globalThis.chrome = { storage: { local: { get: async () => ({}), set: async () => {} } } };
+  const calls = [];
+  const feed = (tag, name = 'releases.win.json') => ({ name, browser_download_url: HELPER_RELEASES + '/download/' + tag + '/' + name });
+  const recent = feed('v1'), earlier = feed('v2', 'Releases.Win.json');
+  const asset = (version, extra = {}) => ({ PackageId: 'MockingwordHelper', Type: 'Full', Version: version, ...extra });
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(url);
+    if (url === recent.browser_download_url) return { ok: true, json: async () => ({ Assets: [asset('1.0.0'), asset('9.0.0', { PackageId: 'Other' })] }) };
+    if (url === earlier.browser_download_url) return { ok: true, json: async () => ({ Assets: [asset('2.0.0'), asset('3.0.0-beta'), asset('4.0.0', { Type: 'Delta' })] }) };
+    assert.match(url, /\?per_page=10&page=1$/);
+    return { ok: true, json: async () => [
+      { assets: [earlier], published_at: '2026-12-01' },
+      { assets: [feed('preview')], prerelease: true, published_at: '2026-12-04' },
+      { assets: [recent, feed('v1', 'releases.stable.json')], published_at: '2026-12-03' },
+      { assets: [feed('other', 'releases.win-x64.json')], published_at: '2026-12-02' },
+    ] };
+  });
+  assert.equal((await checkNativeUpdate(true)).version, '2.0.0');
+  assert.deepEqual(calls.slice(1), [recent.browser_download_url, earlier.browser_download_url]);
+});
+
+test('Native Messaging v1 は旧 hello の基本機能を使い、必要な任意機能がなければ生成を送らない', async () => {
+  const hello = parseHello({ v: 1, helperVersion: '1.0.0', maxParallel: 8 });
+  assert.equal(hello.capabilities.size, 0);
+  assert.throws(() => parseHello({ v: 2, helperVersion: '1.0.0', maxParallel: 8 }), { code: 'invalid_hello' });
+  assert.throws(() => parseHello({ v: 1, helperVersion: '1.0.0', maxParallel: 8, capabilities: [true] }), { code: 'invalid_hello' });
+  const sent = [];
+  const native = createNativeEngine({
+    connect: async () => ({ hello, request: (...args) => sent.push(args) }),
+  });
+  await assert.rejects(native({ requiredCapabilities: ['future-option'] }, new AbortController().signal), { code: 'capability_missing' });
+  assert.deepEqual(sent, []);
+});
+
+test('ヘルパー切断で進行中のすべての要求を回収し、2回目はブラウザー内で訳す', async () => {
+  const oldChrome = globalThis.chrome;
+  const offscreen = [];
+  globalThis.chrome = {
+    offscreen: { hasDocument: async () => true },
+    runtime: { sendMessage: async (message) => { offscreen.push(message); return { ok: true, text: 'ブラウザー内の訳文' }; } },
+  };
+  const sent = [];
+  const port = fakePort((message) => sent.push(message));
+  const connection = openNativeConnection(port, () => {});
+  configureNative({
+    available: async () => true,
+    reason: (error) => error.code,
+    complete: (_options, signal) => connection.request('complete', {}, { signal }),
+  });
+  const requestId = 'native-disconnect';
+  const options = { requestId, model: '0.8B', nativeHelper: true, device: 'auto' };
+  try {
+    const running = [1, 2].map(() => complete('Text', { ...options, operation: { attempt: 1 } }));
+    await new Promise(setImmediate);
+    assert.equal(connection.pending, 2);
+    const failures = running.map((task) => assert.rejects(task, NativeFallback));
+    port.lose();
+    await Promise.all(failures);
+    assert.equal(connection.pending, 0);
+    assert.deepEqual(offscreen, []);
+    const result = await complete('Text', { ...options, operation: { attempt: 2 } });
+    assert.equal(result.text, 'ブラウザー内の訳文');
+    assert.equal(offscreen[0].operation.attempt, 2);
+    assert.equal(sent.length, 2);
+  } finally {
+    configureNative(undefined);
+    globalThis.chrome = oldChrome;
+  }
+});
+
+test('OPFS コピーは ACK の確認まで次のチャンクを読まず、不正なオフセットは転送を中断する', async () => {
+  const model = { name: '0.8B', size: MODEL_CHUNK_SIZE + 4 };
+  const events = [];
+  let ack;
+  const request = async (type, data) => {
+    events.push([type, data.offset]);
+    if (type === 'model.upload.begin') return { state: 'uploading', uploadId: 'upload', nextOffset: 0 };
+    if (type === 'model.upload.chunk') return new Promise((resolve) => { ack = resolve; });
+    if (type === 'model.upload.end') return { state: 'ready' };
+  };
+  const read = (_name, offset, size) => {
+    events.push(['read', offset]);
+    return { ok: true, bytes: 'A'.repeat(Math.ceil(size / 3) * 4) };
+  };
+  const copy = copyModel(request, model, read, ({ loaded }) => events.push(['progress', loaded]), new AbortController().signal);
+  await new Promise(setImmediate);
+  assert.deepEqual(events.map(([type]) => type), ['model.upload.begin', 'read', 'model.upload.chunk']);
+  ack({ nextOffset: MODEL_CHUNK_SIZE });
+  await new Promise(setImmediate);
+  assert.deepEqual(events.slice(-3), [['progress', MODEL_CHUNK_SIZE], ['read', MODEL_CHUNK_SIZE], ['model.upload.chunk', MODEL_CHUNK_SIZE]]);
+  ack({ nextOffset: MODEL_CHUNK_SIZE + 3 });
+  await assert.rejects(copy, { code: 'invalid_response' });
+  assert.equal(events.at(-1)[0], 'model.upload.abort');
+});
+
+test('呼び出し元は切替と切断が重なっても一度だけ再送し、旧試行の途中と結果を破棄する', async () => {
+  const ports = [];
+  const messages = [];
+  const progress = [];
+  const retries = [];
+  const request = requestTranslation(() => {
+    const port = fakePort((message) => messages.push(message));
+    ports.push(port);
+    return port;
+  }, { type: MSG.TRANSLATE_ONE, text: 'Text' }, {
+    onProgress: ({ text }) => progress.push(text),
+    onRetry: (reason) => retries.push(reason),
+  });
+  const first = messages[0].operation;
+  ports[0].receive({ type: MSG.TRANSLATION_ACCEPTED, operation: first, model: '2B' });
+  ports[0].receive({ type: MSG.TEXT_PARTIAL, operation: first, text: '最初の途中' });
+  ports[0].receive({ type: MSG.TRANSLATION_RETRY, operation: first, reason: '切断' });
+  ports[0].lose();
+  ports[0].receive({ ok: true, operation: first, text: '古い結果' });
+  ports[0].receive({ type: MSG.TEXT_PARTIAL, operation: first, text: '古い途中' });
+  const second = messages[1].operation;
+  assert.deepEqual(second, { ...first, attempt: 2 });
+  assert.equal(messages[1].model, '2B');
+  ports[1].receive({ type: MSG.TEXT_PARTIAL, operation: second, text: '再送の途中' });
+  ports[1].receive({ ok: true, operation: second, text: '確定した訳文' });
+  ports[1].lose();
+  assert.deepEqual(retries, ['切断']);
+  assert.deepEqual(progress, ['最初の途中', '再送の途中']);
+  assert.equal(messages.length, 2);
+  assert.equal((await request.result).text, '確定した訳文');
+});
+
+test('ブラウザー内モデルは固定 URL の容量を数え、全体を開かず指定範囲だけを読む', async () => {
+  const model = MODELS['0.8B'];
+  const sizes = new Map([[model.url, model.size], [MODELS['2B'].url, 12]]);
+  const ranges = [];
+  const files = modelFiles({
+    getNameFromURL: async (url) => url,
+    getSize: async (url) => sizes.get(url) ?? -1,
+    readMetadata: async (url) => ({ originalURL: url, originalSize: sizes.get(url) }),
+    delete: async (url) => sizes.delete(url),
+    open: async (url) => ({
+      size: sizes.get(url),
+      slice(start, end) {
+        ranges.push([start, end]);
+        return new Blob([new Uint8Array([97, 98, 99])]);
+      },
+    }),
+  });
+  assert.deepEqual((await files.list()).models, [
+    { name: '0.8B', bytes: model.size, complete: true },
+    { name: '2B', bytes: 12, complete: false },
+  ]);
+  assert.deepEqual(await files.read('0.8B', model.size - 3, 3), { ok: true, bytes: 'YWJj' });
+  assert.deepEqual(await files.read('2B', 0, 3), { ok: false });
+  assert.deepEqual(ranges, [[model.size - 3, model.size]]);
+  await assert.rejects(files.read('0.8B', 0, MODEL_CHUNK_SIZE + 1));
+  assert.deepEqual((await files.remove('0.8B')).models, [
+    { name: '0.8B', bytes: 0, complete: false },
+    { name: '2B', bytes: 12, complete: false },
+  ]);
+});
+
+test('v1 の基本翻訳はロードを共有し、ヘルパーの同時実行上限とデルタの順序を守る', async () => {
+  const requests = [];
+  const port = fakePort((frame) => {
+    requests.push(frame);
+    const reply = (type, data) => port.receive({ v: 1, id: frame.id, type, data });
+    if (frame.type === 'model.ensure') reply('result', { state: 'ready' });
+    if (frame.type === 'runtime.prepare') reply('result', { runtimeId: 'model', parallel: 2, loadMs: 5, gpuName: 'Vulkan test' });
+    if (frame.type === 'complete') {
+      reply('delta', { seq: 1, text: '訳', completionTokens: 1 });
+      reply('delta', { seq: 2, text: '文', completionTokens: 2 });
+      reply('result', { completionTokens: 2, genMs: 8 });
+    }
+  });
+  const connection = openNativeConnection(port, () => {});
+  connection.hello = parseHello({ v: 1, helperVersion: '1.2.3', maxParallel: 2 });
+  const loaded = [];
+  const completeNative = createNativeEngine({
+    connect: async () => connection,
+    withBrowserReleased: (_signal, prepare) => prepare(),
+    prepared: (runtime) => loaded.push(runtime),
+  });
+  const streams = [[], []];
+  const results = await Promise.all(streams.map((chunks) => completeNative({
+    model: '0.8B', parallel: 8, ubatch: 512, prompt: 'Text', maxTokens: 32, lines: 1, sourceChars: 4, stop: [],
+  }, new AbortController().signal, (text) => chunks.push(text))));
+  assert.deepEqual(requests.map(({ type }) => type), ['model.ensure', 'runtime.prepare', 'complete', 'complete']);
+  assert.equal(requests[1].data.parallel, 2);
+  assert.equal(loaded[0].gpuName, 'Vulkan test');
+  assert.deepEqual(results.map(({ text }) => text), ['訳文', '訳文']);
+  assert.deepEqual(streams, [['訳', '訳文'], ['訳', '訳文']]);
+  connection.close();
 });

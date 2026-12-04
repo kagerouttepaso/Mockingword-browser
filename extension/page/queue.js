@@ -2,6 +2,7 @@
 // 古くなったバッチ（段落が消えた・文字が変わった）は取り消す。設計は docs/04_ページの翻訳.md「訳す順番と送信」。
 
 import { MSG } from '../shared/messages.js';
+import { BROWSER_RETRY_NOTICE, requestTranslation } from '../shared/translation-request.js';
 import { LOCAL_DEFAULTS, normalizeLocal } from '../shared/settings.js';
 import { chunk, groupedChunk, short } from '../shared/text.js';
 import { connected, regroup } from './para.js';
@@ -152,6 +153,7 @@ export async function enqueue(paras) {
 
 /** 訳し始めに送ったバッチ。これが返るまでは画面内の段落を含むバッチで空き枠を使う。 */
 let firstBatch = null;
+const requests = new Map();
 
 /** 優先順の先頭を最初に送り、空き枠には画面内の続きを送る。画面外だけのバッチは最初の返事まで待つ。 */
 export function pump() {
@@ -192,10 +194,20 @@ async function runChunk(chunk, generation) {
   trace('送信', { id, lines: texts.length, chars: texts.join('').length, screen, texts: texts.map((s) => short(s)), inflight: state.chunks.size, pending: state.pending.size });
   let response;
   try {
-    response = await send({ type: MSG.TRANSLATE_BATCH, texts, id, target: state.target });
+    const request = requestTranslation(
+      (options) => chrome.runtime.connect(options), { type: MSG.TRANSLATE_BATCH, id, texts, target: state.target }, {
+        onProgress: ({ lines }) => showPartial(id, lines),
+        onRetry() {
+          showPartial(id, texts.map((_, i) => ({ i, text: '', complete: false })));
+          barMessage(BROWSER_RETRY_NOTICE);
+        },
+      });
+    requests.set(id, request);
+    response = await request.result;
   } catch (e) {
     response = { ok: false, error: e.message };
   } finally {
+    requests.delete(id);
     state.chunks.delete(id);
     if (state.chunks.size === 0 && state.busySince) {
       state.busyMs += performance.now() - state.busySince;
@@ -260,7 +272,7 @@ export function cancelStale() {
     if (c.generation === state.generation && !c.paras.every((p, i) => !connected(p) || p.text !== c.texts[i])) continue;
     c.cancelling = true;
     trace('取り消し', { id, age: Math.round(performance.now() - c.t) });
-    notify({ type: MSG.CANCEL, id });
+    requests.get(id)?.cancel();
   }
 }
 
@@ -273,11 +285,12 @@ export function showPartial(id, lines) {
   if (!c || c.cancelling || c.generation !== state.generation) return;
   for (const { i, text, complete } of lines) {
     const para = c.paras[i];
-    if (!para || !text || para.text !== c.texts[i]) continue;
-    applyPartial(para, text, complete);
+    if (!para || para.text !== c.texts[i]) continue;
+    const update = (p) => text ? applyPartial(p, text, complete) : clearPartial(p);
+    update(para);
     // 同じ文を待っている段落にも先に出す（最後の返事で確定した訳に置き換わる）。
     for (const w of waiting.get(`${c.generation}\n${c.texts[i]}`) ?? []) {
-      if (w.text === c.texts[i]) applyPartial(w, text, complete);
+      if (w.text === c.texts[i]) update(w);
     }
   }
 }

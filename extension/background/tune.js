@@ -130,6 +130,7 @@ export async function speedTest(options) {
   if (running) throw new Error('調整の途中です。終わるまで待ってください。');
   running = { stop: false };
   try {
+    await unload();
     progress({ text: '今の設定で測っています…（モデルの読み込みを含め数十秒）' });
     const r = await measure(options);
     const row = { ...r, ubatch: options.ubatch, label: label({ ...options, ...r }, r.device) };
@@ -152,6 +153,7 @@ export async function autoTune(options) {
   running = { stop: false };
   const rows = [];
   try {
+    await unload();
     const base = { ...options, requestId: undefined, debugLog: false };
     // 最初に今の動作モードで1回読み込み、GPU か CPU かを確かめる（自動で CPU に落ちたときは CPU の調整をする）。
     progress({ text: 'モデルを読み込み、GPU か CPU かを確かめています…', rows });

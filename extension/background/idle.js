@@ -1,7 +1,7 @@
 // 未使用時のモデルの解放。最後に訳した時刻を storage.session に置き（Service Workerが止まっても消えない）、
 // 1分おきに見て、設定の分数を過ぎたらOffscreen Documentごと閉じる。設計は docs/03_翻訳コア.md「メモリーの解放」。
 
-import { status, unload } from '../core/engine.js';
+import { browserBusy, status, unload } from '../core/engine.js';
 import { settings } from './config.js';
 import { tuning } from './tune.js';
 
@@ -27,10 +27,10 @@ export function startIdleCheck() {
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== ALARM) return;
   const { idleMinutes } = await settings();
-  if (!idleMinutes || tuning() || !(await chrome.offscreen.hasDocument())) return;
+  if (!idleMinutes || tuning() || browserBusy() || !(await chrome.offscreen.hasDocument())) return;
   if (Date.now() - ((await lastUse()) ?? 0) < idleMinutes * 60_000) return;
   if ((await status()).loading) return; // 初回の取得など、読み込みの途中は解放しない
-  await unload();
+  await unload({ onlyBrowser: true });
   console.info(`[Mockingword] ${idleMinutes}分使わなかったのでモデルを解放しました`);
 });
 

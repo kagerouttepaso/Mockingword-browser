@@ -12,7 +12,8 @@
 // visible: false で隠すだけでは、ブラウザーが隠した項目も数えて拡張機能の名前の下にまとめる（2026-11-16、Brave で作者が確認）ので、取り除く。
 
 import { MSG } from '../shared/messages.js';
-import { unload } from '../core/engine.js';
+import { unloadTranslations } from './translation-ports.js';
+import { tuning } from './tune.js';
 import { languageLabel, pdfFontOf } from '../shared/languages.js';
 import { settings } from './config.js';
 import { isPdf, isViewer, openPdfPage, openTextPage, sendToPage } from './pages.js';
@@ -78,7 +79,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const id = String(info.menuItemId);
   if (id === 'open-text') return openTextPage();
   if (id === 'open-pdf') return chrome.tabs.create({ url: chrome.runtime.getURL('ui/pdf.html') });
-  if (id === 'unload') return unload();
+  if (id === 'unload' && !tuning()) return unloadTranslations();
   if (!tab?.id) return;
   // 右クリックした場所が枠（iframe）の中なら、その枠へ差し込む。
   const frameId = info.frameId ?? 0;

@@ -1,10 +1,16 @@
 // 設定画面。選んだ値は chrome.storage.sync（同期する設定）か chrome.storage.local（PCごとの調整）に置き、
 // Service Worker（background/config.js）が翻訳のたびに読む。
-import { DEFAULTS, LOCAL_DEFAULTS, PARALLEL_CHOICES, UBATCH_CHOICES, fillLanguages, fillTargets, describeStatus, normalizeLocal } from '../shared/settings.js';
+import { DEFAULTS, LOCAL_DEFAULTS, PARALLEL_CHOICES, UBATCH_CHOICES, canUnloadModel, fillLanguages, fillTargets, describeStatus, normalizeLocal } from '../shared/settings.js';
 import { normalizeTarget } from '../shared/languages.js';
 import { MSG } from '../shared/messages.js';
 import { describeGpu, describeGpuCheck } from '../shared/gpu.js';
 import { initFontOptions } from './options-fonts.js';
+import { initNativeOptions, refreshModelFiles } from './options-native.js';
+
+initNativeOptions();
+document.getElementById('model-files-refresh').onclick = refreshModelFiles;
+void refreshModelFiles();
+window.addEventListener('focus', () => { void refreshModelFiles(); });
 
 const cores = navigator.hardwareConcurrency || 1;
 document.getElementById('cores').textContent = cores;
@@ -183,7 +189,7 @@ document.getElementById('opengraphics').onclick = () => chrome.tabs.create({ url
 async function render() {
   const s = await chrome.runtime.sendMessage({ type: MSG.STATUS });
   document.querySelector('#status span').textContent = describeStatus(s);
-  unload.disabled = !s?.loaded && !s?.loading;
+  unload.disabled = !canUnloadModel(s);
   // 読み込み済みなら、そのモデルが使っている GPU の報告がいちばん確かなので、欄をそれで出し直す（計算が止まったときも分かる）。
   if (s?.loaded && s.gpu) showGpu(s.gpu);
 

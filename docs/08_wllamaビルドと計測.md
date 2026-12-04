@@ -4,19 +4,19 @@
 
 固定版の wllama を自分でビルドし、配布物との訳・速度の一致と、生成1 step の内訳を確認するための手順。成果物、ソース、ブラウザー用の拡張コピー、計測結果は、リポジトリ外の WORK に出す。
 
-baseline の0.8Bの訳・速度を受入済み。profile と profile-gpu のビルド・内訳取得もホストで確認した。2Bの通常版の採否は、前後の基準を含む再計測で確定する。pins.json は image digest・Dawn SHA-256・npm の版を保存している。候補を重ねる入口と差分ビルドはオフライン検証済みで、ホストの確認を続ける。
+同梱する通常版は wllama 4.0.0 に16本のパッチを適用する。再現用のコマンドと出力 SHA-256 は [vendor README](../extension/vendor/wllama/README.md) にある。以下の `--patches` を省略した例は、追加パッチを含まない比較用ビルドを作る。
 
 ## 固定する入力
 
 | 部品 | 固定値と照合方法 |
 | --- | --- |
-| wllama | 3.13.0、6647c1ea3837b2f0205a300c3bf5ff644aaa06bf |
-| llama.cpp | 7d7f0287530bc8981690f361d8c1627dbae1c99a。wllama の gitlink も照合 |
+| wllama | 4.0.0、2944227fdf911c04434ee28ca5a3d406eeddea96 |
+| llama.cpp | 0b51bb2fed322bc884f96f98db340e2b0f6ea176。wllama の gitlink も照合 |
 | emsdk | emscripten/emsdk:4.0.20。初回に image digest を取得し、以後は digest で指定 |
 | Node | node:24.18.1-bookworm-slim。初回に image digest と npm の版を固定 |
 | Dawn | v20260317.182325 の emdawnwebgpu_pkg ZIP。初回の SHA-256 を固定し、以後は毎回照合 |
-| npm 依存 | wllama 3.13.0 の package-lock.json。SHA-256 を照合して npm ci |
-| 比較する配布物 | vendor の README と pins.json にある index.js / wllama.wasm の SHA-256 |
+| npm 依存 | wllama 4.0.0 の package-lock.json。SHA-256 を照合して npm ci |
+| 旧配布物との照合 | pins.json の distribution は旧配布物の SHA-256。4.0.0 同梱版の照合値は vendor README に記載 |
 
 Linux/amd64 の Docker エンジン、Git、Node 24、Brave を用意する。Windows の PowerShell から実行できる。ビルド用 OS パッケージの追加・更新は行わず、固定イメージ内の Git・CMake・Python・emscripten を使う。
 
@@ -24,11 +24,11 @@ WORK の既定は環境変数 LOCALAPPDATA の下の plamo-translate-build。PLA
 
 ## baseline を作る
 
-PowerShell で リポジトリのフォルダーへ移動し、次を順に実行する。最初のビルドは Git 履歴とコンテナーイメージを取得するため、通信と空き容量が必要になる。
+PowerShell で リポジトリのフォルダーへ移動し、次を順に実行する。以下の比較では、先に vendor README の手順で16パッチを含む通常版を作っておく。最初のビルドは Git 履歴とコンテナーイメージを取得するため、通信と空き容量が必要になる。
 
 ```powershell
 node tools/wllama/build.mjs --variant baseline
-node tools/profile.mjs --models 0.8B --variants distribution,baseline
+node tools/profile.mjs --models 0.8B --reference baseline --candidate baseline-candidate-f2109d559dc6
 ```
 
 build.mjs は初回に不足している digest・hash を pins.json へ書く。取得値の差分を確認し、受入確認後に台本と一緒に管理する。2回目以降は固定値との不一致で停止する。取得だけを先に行う場合は --pins-only を指定する。
@@ -37,8 +37,8 @@ build.mjs は初回に不足している digest・hash を pins.json へ書く�
 
 1. wllama の commit、llama.cpp の gitlink / commit、package-lock.json を照合する。
 2. patches/build、追加候補、計測用の順に確認・適用する。追加候補は --patches のディレクトリ指定順、各ディレクトリ内はファイル名順。baseline には計測コードを入れない。
-3. Docker 内で固定依存を準備し、upstream と同じ WebGPU・JSPI・memory64・O3・msimd128・pthread の WASM を作る。npm と Emscripten のシステム・port cache は volume に保持する。
-4. 新しく作った wllama.js と wllama.wasm を src/wasm へ置く。build_worker.sh で新しい glue を Worker に埋め込み、その後に build:tsup を実行する。
+3. Docker 内で固定依存を準備し、upstream と同じ 32-bit WASM（`LLAMA_WASM_MEM64=OFF`）を WebGPU・JSPI・RPC（`GGML_RPC=ON`）付きで作る。npm と Emscripten のシステム・port cache は volume に保持する。
+4. 生成した wllama.js を src/wasm へコピーする。scripts/pack_wasm.js で JavaScript の glue と関数名を WASM のカスタムセクションへ格納し、src/wasm/wllama.wasm に出力する。cpp/generate_glue_prototype.js、scripts/build_worker.sh、build:tsup の順で JS を生成する。
 5. 成果物と manifest を WORK/runs/baseline-時刻/artifacts に保存する。
 
 成果物は index.js、wasm/wllama.wasm、build-manifest.json、toolchain.json。配布する2ファイルの形と、offscreen の default WASM URL 指定を保つ。manifest には入力、パッチと台本の hash、コンパイラーなどの版、成果物の hash・サイズを残す。
@@ -53,10 +53,10 @@ baseline の翻訳・速度を確認してから profile を作り、同じモ�
 
 ```powershell
 node tools/wllama/build.mjs --variant profile
-node tools/profile.mjs
+node tools/profile.mjs --variants baseline,profile
 ```
 
-profile.mjs の既定は、両モデルについて distribution → baseline → profile → baseline → distribution の順で測る。各起動は新しいプロファイルで、ウォームアップ1回と3回の計測をまとめて行う。モデルは固定URL・サイズ・SHAを共有キャッシュで確認し、同じバイトをローカルから供給する。取得・照合は測定前にモデルごとに1回行う。
+profile.mjs の既定は、両モデルについて distribution → baseline → profile → baseline → distribution の順で測る。`distribution` は旧配布物の hash を要求するため、4.0.0 の比較では上記のように成果物を明示する。各起動は新しいプロファイルで、ウォームアップ1回と3回の計測をまとめて行う。モデルは固定URL・サイズ・SHAを共有キャッシュで確認し、同じバイトをローカルから供給する。取得・照合は測定前にモデルごとに1回行う。
 
 共有キャッシュの既定は LOCALAPPDATA 配下の plamo-translate-build/models。PLAMO_MODEL_CACHE または --model-cache で変更できる。PLAMO_MODEL_CACHE_OFFLINE=1 では未準備のモデルを取得せず停止する。準備用は tools/lib/model-cache.mjs、接続確認用は tools/lib/model-cache-probe.mjs。Fetchを持たないWorkerでは実行前のfetchフックを使い、漏れはNetwork監視と供給量の確認で検出する。
 
@@ -132,13 +132,13 @@ qualityMatch は追加のマーカーつき文章の一致、markersPreserved �
 別訳の原因を調べる場合は、同じ8バッチの追加試行を指定する。追加分はウォームアップ後の速度3回の中央値・ばらつきに含めず、版内・版間の訳の比較へ使う。基準版でも同じ別訳が出ることを確認するために使う。
 
 ```powershell
-node tools/profile.mjs --models 0.8B --variants distribution,baseline --parallel 4 --quality-replays 12
+node tools/profile.mjs --models 0.8B --reference baseline --candidate baseline-candidate-f2109d559dc6 --parallel 4 --quality-replays 12
 ```
 
 同時実行の影響を切り分ける補足確認には --parallel 1 を使う。この結果は同時4本の結果と別の report.json に保存する。版間が一致するか、版内で揺れ続けるかを、同じ指標で確認する。
 
 ```powershell
-node tools/profile.mjs --models 0.8B --variants distribution,baseline --parallel 1
+node tools/profile.mjs --models 0.8B --reference baseline --candidate baseline-candidate-f2109d559dc6 --parallel 1
 ```
 
 WASM 自体が異なる場合は、section と関数本体を次の台本で比較できる。引数には配布物と専用ビルドのファイルを指定する。JS・commit・パッチ・コンパイル設定と合わせて、差のある関数が通常の推論へ影響するかを判断する。

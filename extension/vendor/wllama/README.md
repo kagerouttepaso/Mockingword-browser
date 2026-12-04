@@ -4,12 +4,14 @@
 
 ## 現在のファイルと差し替え状態
 
-現在の JS・WASM は、下表の10フォルダー16パッチを固定版へ重ねた通常版（artifactId `baseline-candidate-a5e38c85bf2b`、入力 hash `34c96d93a7acf66bed1fdbbbd947bc8993e660d86efc17bbdf640ccf94bdf9c3`）。
+現在の JS・WASM は、下表の10フォルダー16パッチを固定版へ重ねた通常版（artifactId `baseline-candidate-f2109d559dc6`、入力 hash `3df206b80d12fc8cf06cc257e8f6042004d8ca214ff46e46280c8b898be9fa74`）。
 
 | ファイル | SHA-256 |
 | --- | --- |
-| `index.js` | `27e54e423c920e8ad9feec1ace4833a4a49afabf741d88ce7727c1a9f892bee7` |
-| `wasm/wllama.wasm` | `8dcbdbd74983f3aba0541c7e8375a9f41b1d35ccbe2f6b25a397dd6f9af4c1c1` |
+| `index.js` | `886d591bb7ec65fa2fdfb223dfe4ac8834a621a17fdea0eebbae2445f848be09` |
+| `wasm/wllama.wasm` | `c641af0e005ed7b0844d44a8730aaf3c5fe073b9e57455813eaf9aa6cf7a1491` |
+
+2026-12-04 に同じ入力 hash で `--rebuild --clean` を実行した。JS はバンドルキャッシュを再利用して一致した。WASM は再コンパイル後の SHA-256 が `a8c44982f6700e511ea0e244016329dddebff28c78571a6df14850876f7e3d9d` になった。差は code セクションの3関数（`llama_context::graph_reserve`、`server_decision_context::fill_task_joint`、`llama_kv_cache::state_read_meta`）の命令列113バイトに限られた。命令列が変わる要因は特定できていない。同梱には、速度と訳を検証した表の2ファイルを使用した。
 
 作り直すときは、拡張のフォルダーの1つ上（リポジトリ直下）で次を実行し、出力された成果物の2ファイルを一緒に差し替える。
 
@@ -17,25 +19,16 @@
 node tools/wllama/build.mjs --variant baseline --patches tools/wllama/patches/commands,tools/wllama/patches/sampling,tools/wllama/patches/matmul,tools/wllama/patches/result,tools/wllama/patches/prefill,tools/wllama/patches/matmul-h8,tools/wllama/patches/attn,tools/wllama/patches/prefill-m8,tools/wllama/patches/sampling-stable,tools/wllama/patches/adapter
 ```
 
-| 項目 | 値 |
-| --- | --- |
-| 取得元 | npm の `@wllama/wllama` 3.13.0（2026-11-08公開）。<https://github.com/ngxson/wllama> |
-| 取得日 | 2026-11-09 |
-| tarball の integrity | `sha512-ZvoRdQAn+E+18EvQ9qS036gudiI9rbZRBJgG/qNICPPwrA0Y6SMMdbziz/j7K/0WxcbJlhaRraVIYsnEy732NA==`（npm の値と一致を確認） |
-| 現在の2ファイル | `esm/index.js` → `index.js`、`esm/wasm/wllama.wasm` → `wasm/wllama.wasm`（どちらも上表の自前パッチ版。adapter パッチが WebGPU の関数を新しく使い、`probeBackend()` を足すので、JS も配布物と変わる） |
-| SHA-256 | `index.js` `27e54e423c920e8ad9feec1ace4833a4a49afabf741d88ce7727c1a9f892bee7`、`wllama.wasm` `8dcbdbd74983f3aba0541c7e8375a9f41b1d35ccbe2f6b25a397dd6f9af4c1c1` |
-| ライセンス | MIT License（Copyright (c) Xuan Son Nguyen）。同梱の llama.cpp も MIT License |
-
 ## 自前ビルドの固定入力
 
 | 部品 | 版 |
 | --- | --- |
-| wllama | 3.13.0、commit `6647c1ea3837b2f0205a300c3bf5ff644aaa06bf` |
-| llama.cpp | commit `7d7f0287530bc8981690f361d8c1627dbae1c99a` |
+| wllama | [ngxson/wllama](https://github.com/ngxson/wllama) 4.0.0、commit `2944227fdf911c04434ee28ca5a3d406eeddea96` |
+| llama.cpp | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)、commit `0b51bb2fed322bc884f96f98db340e2b0f6ea176` |
 | ツールチェーン・依存関係 | `tools/wllama/pins.json` の digest・hash で固定 |
 | 作り方・出力 | [ビルドと計測](../../../docs/08_wllamaビルドと計測.md)。成果物と build manifest はリポジトリ外の WORK に出す |
 
-3.13.0 を選んだ理由は、同梱の llama.cpp が PLaMo 3（`plamo3`）とそのトークナイザーの前処理に対応しているため。3.8.1 以前はこの前処理に未対応。
+4.0.0 の採用時の速度・訳の比較は [高速化の検算と次の案](../../../docs/10_高速化の検算と次の案.md#wllama-400-への更新2026-12-04) に記録した。
 
 ## 採用パッチ
 
@@ -60,7 +53,7 @@ H6 の `samplers: ["temperature"]` は offscreen の要求設定として採用�
 
 offscreen は温度0に固定した翻訳へ `backend_sampling: true`・`backend_sampling_token_only: true`・`samplers: ["temperature"]` を渡す。ページ・選択範囲・テキスト翻訳とも同じ生成経路を使う。
 
-配布版3.13.0でも `backend_sampling` と `samplers` は有効。`backend_sampling_token_only` は配布版の schema に無く、未知の項目として無視される。追加項目は JS で JSON へ渡され、固定版の [server schema](https://github.com/ggml-org/llama.cpp/blob/7d7f0287530bc8981690f361d8c1627dbae1c99a/tools/server/server-schema.cpp) が登録した項目だけを評価する。token-only の効果には sampling パッチを含む自前 WASM が必要。
+上流版でも `backend_sampling` と `samplers` は有効。`backend_sampling_token_only` は配布版の schema に無く、未知の項目として無視される。追加項目は JS で JSON へ渡され、固定版の [server schema](https://github.com/ggml-org/llama.cpp/blob/0b51bb2fed322bc884f96f98db340e2b0f6ea176/tools/server/server-schema.cpp) が登録した項目だけを評価する。token-only の効果には sampling パッチを含む自前 WASM が必要。
 
 ## ライセンスと更新
 

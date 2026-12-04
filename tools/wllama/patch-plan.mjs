@@ -42,7 +42,7 @@ export function buildPlan(variant, pins, candidatePatches = []) {
   const candidateHash = candidatePatches.length ? sha256(JSON.stringify(candidatePatches.map((patch) => patch.sha256))) : null;
   const artifactId = variant + (candidateHash ? `-candidate-${candidateHash.slice(0, 12)}` : '');
   const cmakePatches = patches.flatMap((patch) => patchSections(patch.text).filter((section) => /^diff --git a\/.*(?:CMakeLists\.txt|\.cmake)\s/m.test(section))).map(sha256);
-  const cmakeFlags = ['-DGGML_WEBGPU=ON', '-DGGML_WEBGPU_JSPI=ON', '-DWLLAMA_TEST_BACKEND=OFF', `-DGGML_WEBGPU_GPU_PROFILE=${variant === 'profile-gpu' ? 'ON' : 'OFF'}`];
+  const cmakeFlags = ['-DEMSCRIPTEN_SYSTEM_PROCESSOR=wasm', '-DLLAMA_WASM_MEM64=OFF', '-DGGML_RPC=ON', '-DGGML_WEBGPU=ON', '-DGGML_WEBGPU_JSPI=ON', '-DWLLAMA_TEST_BACKEND=OFF', `-DGGML_WEBGPU_GPU_PROFILE=${variant === 'profile-gpu' ? 'ON' : 'OFF'}`];
   const configurationHash = sha256(JSON.stringify({ schema: 2, compilerContract: 'emscripten-jspi-memory64-o3-simd128-pthread-no-lto', pins, variant, cmakeFlags, cmakePatches, dockerfile: recipe.Dockerfile }));
   const changedPaths = [...new Set(patches.flatMap((patch) => patchPaths(patch.text)))];
   if (variant.startsWith('profile')) changedPaths.push('cpp/plamo-profile.h', 'cpp/plamo-profile.cpp');

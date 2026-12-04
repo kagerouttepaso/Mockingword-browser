@@ -70,6 +70,14 @@
         <small id="native-progress-text"></small>
         <p id="native-update-row" hidden><small id="native-available"></small> <button id="native-update" hidden>更新を開始</button></p>
         <p id="native-notice" role="status"></p>
+        <div id="native-local-box" class="tune-box" hidden>
+          <div><span id="native-local-title">ローカル読み込み版を検出しました</span><br><small id="native-local-desc"></small></div>
+          <span class="buttons">
+            <button id="native-local-download" type="button">許可スクリプト (.cmd) をダウンロード</button>
+            <button id="native-local-copy" type="button">コマンドをコピー</button>
+            <button id="native-local-reset-copy" type="button" hidden>ストア版のみに戻すコマンドをコピー</button>
+          </span>
+        </div>
         <div class="settings-actions">
           <a id="native-download" target="_blank" rel="noreferrer">インストーラーをダウンロード</a>
           <a id="native-releases" target="_blank" rel="noreferrer">リリース一覧（SHA-256 確認）</a>

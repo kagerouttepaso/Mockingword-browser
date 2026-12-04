@@ -1,5 +1,13 @@
 import { MSG } from '../shared/messages.js';
-import { HELPER_INSTALLER, HELPER_RELEASES, NATIVE_PERMISSION } from '../shared/native-settings.js';
+import {
+  buildAllowOriginCmdScript,
+  buildAllowOriginCommand,
+  buildResetOriginsCommand,
+  HELPER_INSTALLER,
+  HELPER_RELEASES,
+  isLocalExtensionId,
+  NATIVE_PERMISSION,
+} from '../shared/native-settings.js';
 
 const $ = (id) => document.getElementById(id);
 const send = (type, extra) => chrome.runtime.sendMessage({ type, ...extra });
@@ -14,6 +22,15 @@ export function initNativeOptions() {
   const check = $('native-check');
   const update = $('native-update');
   const notice = $('native-notice');
+  const localBox = $('native-local-box');
+  const localTitle = $('native-local-title');
+  const localDesc = $('native-local-desc');
+  const localDownload = $('native-local-download');
+  const localCopy = $('native-local-copy');
+  const localResetCopy = $('native-local-reset-copy');
+  const extensionId = chrome.runtime.id;
+  const isLocal = isLocalExtensionId(extensionId);
+  let localReloadSuggested = false;
   let busy = false;
   let refresh = 0;
 
@@ -23,7 +40,7 @@ export function initNativeOptions() {
     if (sequence !== refresh || !result?.ok) return;
     $('native-section').hidden = !result.windows;
     toggle.checked = result.enabled && result.authorized;
-    reload.hidden = !result.reloadRequired;
+    reload.hidden = !result.reloadRequired && !localReloadSuggested;
     reload.disabled = busy;
     check.disabled = !toggle.checked || result.reloadRequired || busy;
     const phases = {
@@ -56,6 +73,19 @@ export function initNativeOptions() {
     $('native-update-row').hidden = !result.update;
     update.hidden = !result.update || !result.updater;
     update.disabled = busy;
+    if (localBox) {
+      localBox.hidden = !isLocal;
+      if (isLocal) {
+        const connected = Boolean(result.helperVersion);
+        localTitle.textContent = connected ? 'ローカル読み込み版（接続許可済み）' : 'ローカル読み込み版を検出しました';
+        localDesc.textContent = connected
+          ? 'ID: ' + extensionId + ' はヘルパーに接続できます。開発を終えたらストア版のみへ戻せます。'
+          : '通常インストールのヘルパーはストア版のみ許可しています（ID: ' + extensionId + '）。許可スクリプトを実行してから拡張機能を再読み込みしてください。';
+        localDownload.hidden = connected;
+        localCopy.hidden = connected;
+        localResetCopy.hidden = !connected;
+      }
+    }
   }
 
   async function act(action) {
@@ -98,6 +128,48 @@ export function initNativeOptions() {
     const result = await send(MSG.NATIVE_UPDATE);
     notice.textContent = result?.ok ? 'アップデータを開きました。更新内容を確認してください。' : result?.error ?? 'アップデータを開けませんでした。';
   });
+  if (localDownload) {
+    localDownload.onclick = () => {
+      const script = buildAllowOriginCmdScript(extensionId);
+      if (!script) return;
+      const url = URL.createObjectURL(new Blob([script], { type: 'text/plain;charset=ascii' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'allow-mockingword-local.cmd';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      localReloadSuggested = true;
+      reload.hidden = false;
+      notice.textContent = 'allow-mockingword-local.cmd をダウンロードしました。実行して許可した後、「今すぐ再読み込み」を押してください。';
+    };
+  }
+  const copyText = async (text, done) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      notice.textContent = done;
+    } catch {
+      notice.textContent = 'クリップボードへコピーできませんでした。次のコマンドを実行してください：' + text;
+    }
+  };
+  if (localCopy) {
+    localCopy.onclick = () => {
+      localReloadSuggested = true;
+      reload.hidden = false;
+      void copyText(
+        buildAllowOriginCommand(extensionId),
+        'PowerShell コマンドをコピーしました。実行後、「今すぐ再読み込み」を押してください。',
+      );
+    };
+  }
+  if (localResetCopy) {
+    localResetCopy.onclick = () => {
+      void copyText(
+        buildResetOriginsCommand(),
+        'ストア版のみに戻すコマンドをコピーしました。PowerShell で実行して拡張機能を再読み込みしてください。',
+      );
+    };
+  }
   $('native-download').href = HELPER_INSTALLER;
   $('native-releases').href = HELPER_RELEASES;
   void render().catch(() => {});

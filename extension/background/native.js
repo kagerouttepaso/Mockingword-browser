@@ -30,6 +30,9 @@ let generating = 0;
 let revision = 0;
 let platform;
 let state = {};
+let notifyTab = () => {};
+let lastNoticeAt = 0;
+let lastNoticeText = '';
 let backoff = chrome.storage.session.get(BACKOFF).then((value) => value[BACKOFF], () => null);
 
 function recordFailure() {
@@ -108,8 +111,30 @@ function close(code = 'disabled') {
   connection?.close(new NativeError(code));
 }
 
-function markLoad() {
-  if (!state.runtime) state = { ...state, phase: 'preparing' };
+function sendTabNotice(text, force = false) {
+  const next = text ?? '';
+  const now = Date.now();
+  if (!force && next === lastNoticeText) return;
+  if (!force && next && now - lastNoticeAt < 300) return;
+  lastNoticeText = next;
+  lastNoticeAt = now;
+  notifyTab(text);
+}
+
+function progressNotice(progress) {
+  if (!progress?.total) return `ネイティブヘルパーで翻訳モデル（${progress?.model ?? ''}）を準備しています…`;
+  const pct = Math.min(100, Math.floor((progress.loaded / progress.total) * 100));
+  const mb = Math.round(progress.total / 1e6);
+  return pct < 100
+    ? `ネイティブヘルパーで翻訳モデル（${progress.model}、約${mb}MB）を準備しています… ${pct}%`
+    : `ネイティブヘルパーで翻訳モデル（${progress.model}）を読み込んでいます…`;
+}
+
+function markLoad(model) {
+  if (!state.runtime) {
+    state = { ...state, phase: 'preparing' };
+    sendTabNotice(model ? `ネイティブヘルパーで翻訳モデル（${model}）を準備しています…` : 'ネイティブヘルパーでモデルを準備しています…', true);
+  }
 }
 
 const generate = createNativeEngine({
@@ -118,13 +143,18 @@ const generate = createNativeEngine({
     state = { ...state, phase: 'preparing', runtime: null, progress: null };
     return prepare();
   }),
-  report: (progress) => { state = { ...state, phase: 'preparing', progress }; },
+  report: (progress) => {
+    state = { ...state, phase: 'preparing', progress };
+    sendTabNotice(progressNotice(progress));
+  },
   prepared: (runtime) => {
     state = { ...state, phase: 'connected', runtime, progress: null };
+    sendTabNotice(null, true);
   },
 });
 
-export function setUpNative() {
+export function setUpNative(notify = () => {}) {
+  notifyTab = notify;
   configureNative({
     close,
     reason(error) {
@@ -138,13 +168,14 @@ export function setUpNative() {
     async complete(options, signal, partial) {
       users++;
       generating++;
-      markLoad();
+      markLoad(options.model);
       try {
         const result = await generate(options, signal, partial);
         resetBackoff();
         state = { ...state, reason: null, runtimeFailure: false };
         return result;
       } catch (error) {
+        if (!state.runtime) sendTabNotice(null, true);
         if (error.code === 'runtime_exited' || error.code === 'start_timeout') {
           state = { ...state, runtime: null };
           if (!state.runtimeFailure) {
@@ -157,6 +188,7 @@ export function setUpNative() {
         generating--;
         if (--users === 0) {
           state = { ...state, phase: connection?.hello ? 'connected' : state.phase, progress: null };
+          sendTabNotice(null, true);
           void (connecting ?? Promise.resolve()).then(closeWhenIdle, () => {});
         }
       }

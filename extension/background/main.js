@@ -17,7 +17,7 @@ import { buildMenus, fitMenus } from './menus.js';
 import { autoTune, speedTest, stopTune, tuning } from './tune.js';
 import { isPdf, isViewer, onPageLoaded, openTextPage, pageAction, rememberDocument, rememberPageState, sendToPage, setBadge, switchModel } from './pages.js';
 
-setUpNative();
+setUpNative(noticeToTab);
 
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   await migrate(reason);

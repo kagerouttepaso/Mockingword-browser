@@ -167,7 +167,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       retranslate(message.model);
       break;
     case MSG.NOTICE:
-      notice(message.text);
+      if (message.text) notice(message.text);
+      else clearNotice();
       break;
     case MSG.TRANSLATE_SELECTION:
       translateSelection(message.text);

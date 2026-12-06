@@ -20,7 +20,8 @@ try
     var models = new ModelStore(Path.Combine(Installation.DataDirectory, "models"), http);
     models.CleanInterruptedUploads();
     var factory = new LlamaFactory(Path.Combine(Installation.InstallDirectory, "llama", "llama-server.exe"),
-        Path.Combine(Installation.DataDirectory, "keys"), new WindowsChildLauncher(), new WindowsLoopbackOwner());
+        Path.Combine(Installation.DataDirectory, "keys"), new WindowsChildLauncher(), new WindowsLoopbackOwner(),
+        new WindowsVulkanDeviceCatalog());
     var runtime = new RuntimeManager(factory);
     string version = typeof(NativeHost).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!
         .InformationalVersion.Split('+')[0];

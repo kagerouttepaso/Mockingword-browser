@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -13,12 +14,33 @@ using System.Text.RegularExpressions;
 namespace Mockingword.Runtime;
 
 public sealed partial class LlamaFactory(string executable, string keyDirectory,
-    IChildLauncher launcher, ILoopbackOwner owner) : IInferenceFactory
+    IChildLauncher launcher, ILoopbackOwner owner, IVulkanDeviceCatalog? vulkanDevices = null) : IInferenceFactory
 {
+    private readonly IVulkanDeviceCatalog vulkanDevices = vulkanDevices ?? new WindowsVulkanDeviceCatalog();
+
     public async Task<IInferenceServer> StartAsync(RuntimeSettings settings, string modelPath,
         CancellationToken cancellation)
     {
-        var (device, gpuName) = await FindDeviceAsync(cancellation);
+        var devices = await FindDevicesAsync(cancellation);
+        foreach (var device in devices)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            try
+            {
+                return await StartDeviceAsync(settings, modelPath, device, cancellation);
+            }
+            catch (Exception error) when (error is RuntimeExitedException or Win32Exception)
+            {
+                cancellation.ThrowIfCancellationRequested();
+            }
+        }
+        cancellation.ThrowIfCancellationRequested();
+        throw new RuntimeExitedException();
+    }
+
+    private async Task<IInferenceServer> StartDeviceAsync(RuntimeSettings settings, string modelPath,
+        VulkanDevice device, CancellationToken cancellation)
+    {
         using var identity = WindowsIdentity.GetCurrent();
         var user = identity.User ?? throw new RuntimeExitedException();
         var security = new FileSecurity();
@@ -42,7 +64,7 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
                 int port = ChoosePort();
                 var child = launcher.Start(executable,
                 [
-                    "-m", modelPath, "--device", device, "-ngl", "all",
+                    "-m", modelPath, "--device", device.Id, "-ngl", "all",
                     "--host", "127.0.0.1", "--port", port.ToString(),
                     "--api-key-file", keyFile.FullName, "--no-ui", "--no-ui-mcp-proxy", "--verbosity", "4",
                     "--slots", "--no-context-shift", "--swa-full",
@@ -50,9 +72,9 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
                     "-b", Math.Max(2048, settings.Ubatch).ToString(), "-ub", settings.Ubatch.ToString()
                 ]);
                 using var stop = cancellation.Register(child.Stop);
-                var state = new StartupLog(device);
+                var state = new StartupLog(device.Id);
                 var logs = ReadLinesAsync(child.Output, state.Observe);
-                var server = new LlamaServer(child, logs, port, key, owner, settings.SlotCount, gpuName);
+                var server = new LlamaServer(child, logs, port, key, owner, settings.SlotCount, device.Name);
                 bool ready = false;
                 try
                 {
@@ -63,7 +85,7 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
                             // ヘルスチェックが先行した場合は、パイプのログ読み取りを待つ。
                             using var gpuCheck = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
                             gpuCheck.CancelAfter(TimeSpan.FromSeconds(2));
-                            await state.GpuReady.Task.WaitAsync(gpuCheck.Token);
+                            await Task.WhenAny(state.GpuReady.Task, child.Exited).WaitAsync(gpuCheck.Token);
                             cancellation.ThrowIfCancellationRequested();
                             if (child.Exited.IsCompleted)
                                 throw new RuntimeExitedException();
@@ -82,6 +104,10 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
                 {
                     throw new RuntimeExitedException();
                 }
+                catch (JsonException)
+                {
+                    throw new RuntimeExitedException();
+                }
                 finally
                 {
                     if (!ready)
@@ -95,17 +121,19 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
         finally { if (!keyRemoved) keyFile.Delete(); }
     }
 
-    private async Task<(string Id, string Name)> FindDeviceAsync(CancellationToken cancellation)
+    private async Task<IReadOnlyList<VulkanDevice>> FindDevicesAsync(CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         await using var child = launcher.Start(executable, ["--list-devices"]);
         using var stop = cancellation.Register(child.Stop);
-        (string Id, string Name)? device = null;
+        var devices = new List<VulkanDevice>();
         await ReadLinesAsync(child.Output, line =>
         {
-            device ??= ParseVulkanDevice(line);
+            if (ParseVulkanDevice(line) is { } parsed)
+                devices.Add(parsed);
         }).WaitAsync(cancellation);
         await child.Exited.WaitAsync(cancellation);
-        return device ?? throw new RuntimeExitedException();
+        return devices.Count == 0 ? devices : OrderVulkanDevices(devices, vulkanDevices.GetDeviceTypes());
     }
 
     private static int ChoosePort()
@@ -123,13 +151,43 @@ public sealed partial class LlamaFactory(string executable, string keyDirectory,
             consume(line);
     }
 
-    internal static (string Id, string Name)? ParseVulkanDevice(string line)
+    internal static VulkanDevice? ParseVulkanDevice(string line)
     {
         var match = VulkanLine().Match(line);
-        return match.Success ? (match.Groups[1].Value, match.Groups[2].Value) : null;
+        if (!match.Success)
+            return null;
+        return new VulkanDevice(
+            match.Groups[1].Value,
+            match.Groups[2].Value.Trim(),
+            long.Parse(match.Groups[3].Value, System.Globalization.CultureInfo.InvariantCulture),
+            long.Parse(match.Groups[4].Value, System.Globalization.CultureInfo.InvariantCulture));
     }
 
-    [GeneratedRegex(@"^\s+(Vulkan[0-9]+): (.+) \([0-9]+ MiB, [0-9]+ MiB free\)$", RegexOptions.CultureInvariant)]
+    private static int DeviceTypePriority(VulkanDeviceType? type) => type switch
+    {
+        VulkanDeviceType.DiscreteGpu => 5,
+        null => 4,
+        VulkanDeviceType.IntegratedGpu => 3,
+        VulkanDeviceType.VirtualGpu => 2,
+        VulkanDeviceType.Other => 1,
+        _ => 0
+    };
+
+    internal static IReadOnlyList<VulkanDevice> OrderVulkanDevices(IReadOnlyList<VulkanDevice> devices,
+        IReadOnlyDictionary<string, VulkanDeviceType> deviceTypes)
+    {
+        // 親から見えない独立 GPU があり得る。種別不明の候補同士は llama-server の列挙順で試す。
+        return devices
+            .Select(device => (Device: device, Type: deviceTypes.TryGetValue(device.Name, out var type)
+                ? (VulkanDeviceType?)type : null))
+            .OrderByDescending(candidate => DeviceTypePriority(candidate.Type))
+            .ThenByDescending(candidate => candidate.Type.HasValue ? candidate.Device.FreeMiB : 0)
+            .ThenByDescending(candidate => candidate.Type.HasValue ? candidate.Device.TotalMiB : 0)
+            .Select(candidate => candidate.Device)
+            .ToArray();
+    }
+
+    [GeneratedRegex(@"^\s+(Vulkan[0-9]+): (.+) \(([0-9]+) MiB, ([0-9]+) MiB free\)$", RegexOptions.CultureInvariant)]
     private static partial Regex VulkanLine();
     [GeneratedRegex(@"offloaded [1-9][0-9]*/[1-9][0-9]* layers to GPU", RegexOptions.CultureInvariant)]
     private static partial Regex OffloadedLayers();

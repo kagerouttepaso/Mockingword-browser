@@ -1,11 +1,14 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using Mockingword.Runtime;
 using Xunit;
 
 namespace Mockingword.Tests;
 
-public sealed class RuntimeTests
+public sealed class RuntimeTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     internal static readonly RuntimeSettings Settings = new("test", 1, 512);
     internal static readonly Generation Request = new("test", 10, 0, [], false);
@@ -129,13 +132,231 @@ public sealed class RuntimeTests
     }
 
     [Theory]
-    [InlineData("  Vulkan2: Intel(R) Arc(TM) (8192 MiB, 6000 MiB free)", "Vulkan2", "Intel(R) Arc(TM)")]
-    [InlineData("  CUDA0: A GPU (8192 MiB, 6000 MiB free)", null, null)]
-    public void ParsesTheSelectedVulkanDevicesName(string line, string? id, string? name)
+    [InlineData("  Vulkan2: Intel(R) Arc(TM) (8192 MiB, 6000 MiB free)", "Vulkan2", "Intel(R) Arc(TM)", 8192L, 6000L)]
+    [InlineData("  CUDA0: A GPU (8192 MiB, 6000 MiB free)", null, null, null, null)]
+    public void ParsesTheSelectedVulkanDevicesName(string line, string? id, string? name, long? totalMiB, long? freeMiB)
     {
         var device = LlamaFactory.ParseVulkanDevice(line);
         Assert.Equal(id, device?.Id);
         Assert.Equal(name, device?.Name);
+        Assert.Equal(totalMiB, device?.TotalMiB);
+        Assert.Equal(freeMiB, device?.FreeMiB);
+    }
+
+    [Fact]
+    public void OrdersKnownDeviceTypesBeforeComparingMemory()
+    {
+        var devices = new VulkanDevice[]
+        {
+            new("Vulkan0", "CPU", 32768, 16000),
+            new("Vulkan1", "Other", 16384, 12000),
+            new("Vulkan2", "Virtual", 12288, 8000),
+            new("Vulkan3", "Integrated", 7988, 7200),
+            new("Vulkan4", "Discrete", 6144, 5800)
+        };
+        var types = new Dictionary<string, VulkanDeviceType>
+        {
+            ["CPU"] = VulkanDeviceType.Cpu,
+            ["Other"] = VulkanDeviceType.Other,
+            ["Virtual"] = VulkanDeviceType.VirtualGpu,
+            ["Integrated"] = VulkanDeviceType.IntegratedGpu,
+            ["Discrete"] = VulkanDeviceType.DiscreteGpu
+        };
+        Assert.Equal(devices.Reverse(), LlamaFactory.OrderVulkanDevices(devices, types));
+    }
+
+    [Fact]
+    public void BreaksTiesAmongSameGpuTypeByFreeThenTotalMemoryThenEnumerationOrder()
+    {
+        var devices = new VulkanDevice[]
+        {
+            new("Vulkan0", "GPU A", 12288, 4000),
+            new("Vulkan1", "GPU B", 8192, 6000),
+            new("Vulkan2", "GPU C", 16384, 6000),
+            new("Vulkan3", "GPU C", 16384, 6000)
+        };
+        var types = new Dictionary<string, VulkanDeviceType>
+        {
+            ["GPU A"] = VulkanDeviceType.DiscreteGpu,
+            ["GPU B"] = VulkanDeviceType.DiscreteGpu,
+            ["GPU C"] = VulkanDeviceType.DiscreteGpu
+        };
+        Assert.Equal(new[] { devices[2], devices[3], devices[1], devices[0] },
+            LlamaFactory.OrderVulkanDevices(devices, types));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void KeepsEnumerationOrderWhenNoDeviceNameMatches(bool hasUnrelatedEntry)
+    {
+        var devices = new VulkanDevice[]
+        {
+            new("Vulkan0", "GPU A", 6144, 5800),
+            new("Vulkan1", "GPU B", 7988, 7200)
+        };
+        var types = new Dictionary<string, VulkanDeviceType>();
+        if (hasUnrelatedEntry)
+            types["GPU C"] = VulkanDeviceType.DiscreteGpu;
+        Assert.Equal(devices, LlamaFactory.OrderVulkanDevices(devices, types));
+    }
+
+    [Fact]
+    public void TriesUnmatchedDevicesAfterKnownDiscreteGpuAndBeforeKnownIntegratedGpu()
+    {
+        var devices = new VulkanDevice[]
+        {
+            new("Vulkan0", "Integrated", 7988, 7200),
+            new("Vulkan1", "Unmatched A", 6144, 5800),
+            new("Vulkan2", "Unmatched B", 8192, 7500),
+            new("Vulkan3", "Discrete", 4096, 3500)
+        };
+        var types = new Dictionary<string, VulkanDeviceType>
+        {
+            ["Integrated"] = VulkanDeviceType.IntegratedGpu,
+            ["Discrete"] = VulkanDeviceType.DiscreteGpu
+        };
+        Assert.Equal(new[] { devices[3], devices[1], devices[2], devices[0] },
+            LlamaFactory.OrderVulkanDevices(devices, types));
+    }
+
+    [Fact]
+    public void FailedVulkanInstanceCreationDoesNotDestroyTheOutputHandle()
+    {
+        var types = WindowsVulkanDeviceCatalog.GetDeviceTypes(Create,
+            (_, _) => throw new InvalidOperationException("失敗した破棄"),
+            _ => throw new InvalidOperationException("失敗した列挙"));
+        Assert.Empty(types);
+
+        static int Create(in WindowsVulkanDeviceCatalog.VkInstanceCreateInfo info, nint allocator, out nint instance)
+        {
+            instance = 123;
+            return -3; // VK_ERROR_INITIALIZATION_FAILED
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(typeof(DllNotFoundException))]
+    [InlineData(typeof(EntryPointNotFoundException))]
+    [InlineData(typeof(BadImageFormatException))]
+    public void RequestsVulkan12AndKeepsTheCatalogIfTheDestroyEntryPointFails(Type? loaderError)
+    {
+        int destroyCalls = 0;
+        var expected = new Dictionary<string, VulkanDeviceType> { ["GPU"] = VulkanDeviceType.DiscreteGpu };
+        var types = WindowsVulkanDeviceCatalog.GetDeviceTypes(Create, (instance, allocator) =>
+        {
+            Assert.Equal((nint)123, instance);
+            Assert.Equal(nint.Zero, allocator);
+            destroyCalls++;
+            if (loaderError is not null)
+                throw (Exception)Activator.CreateInstance(loaderError)!;
+        }, instance =>
+        {
+            Assert.Equal((nint)123, instance);
+            return expected;
+        });
+        Assert.Same(expected, types);
+        Assert.Equal(1, destroyCalls);
+
+        static int Create(in WindowsVulkanDeviceCatalog.VkInstanceCreateInfo info, nint allocator, out nint instance)
+        {
+            Assert.Equal(1u, info.StructureType);
+            Assert.NotEqual(nint.Zero, info.ApplicationInfo);
+            var application = Marshal.PtrToStructure<WindowsVulkanDeviceCatalog.VkApplicationInfo>(info.ApplicationInfo);
+            Assert.Equal(0u, application.StructureType);
+            Assert.Equal(0x00402000u, application.ApiVersion);
+            instance = 123;
+            return 0;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartsIntegratedGpuAfterDiscreteGpuFails(bool portConflictFirst)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var launcher = new StartupLauncher();
+        using var healthListener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        Task? respond = null;
+        launcher.Launch = (device, port) =>
+        {
+            if (device == "Vulkan0")
+            {
+                healthListener.Bind(new IPEndPoint(IPAddress.Loopback, port));
+                healthListener.Listen();
+                respond = RespondHealthyAsync(healthListener, timeout.Token);
+                return new StartupChild("Vulkan0 model buffer size = 42 MiB\noffloaded 1/1 layers to GPU\n");
+            }
+
+            string failure = portConflictFirst && launcher.Attempts.Count == 1
+                ? "couldn't bind HTTP server socket" : "error loading model";
+            return new StartupChild(failure, exited: true);
+        };
+
+        using var storage = new Scratch();
+        await using var server = await launcher.Factory(storage.Path).StartAsync(Settings, "model", timeout.Token);
+        try
+        {
+            await respond!;
+            Assert.Equal("Integrated", server.GpuName);
+            string[] expected = portConflictFirst ? ["Vulkan1", "Vulkan1", "Vulkan0"] : ["Vulkan1", "Vulkan0"];
+            Assert.Equal(expected, launcher.Attempts);
+            Assert.All(launcher.Children.SkipLast(1), child => Assert.True(child.Disposed));
+            Assert.Empty(Directory.EnumerateFiles(storage.Path));
+        }
+        finally { server.Stop(); }
+    }
+
+    [Fact]
+    public async Task ReportsRuntimeExitAfterEveryGpuFails()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var launcher = new StartupLauncher { Launch = (_, _) => new StartupChild("error loading model", exited: true) };
+        using var storage = new Scratch();
+
+        await Assert.ThrowsAsync<RuntimeExitedException>(() =>
+            launcher.Factory(storage.Path).StartAsync(Settings, "model", timeout.Token));
+
+        Assert.Equal(new[] { "Vulkan1", "Vulkan0" }, launcher.Attempts);
+        Assert.All(launcher.Children, child => Assert.True(child.Disposed));
+        Assert.Empty(Directory.EnumerateFiles(storage.Path));
+    }
+
+    [Fact]
+    public async Task DoesNotTryNextGpuWhenStartupIsCancelled()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var launcher = new StartupLauncher
+        {
+            Launch = (_, _) =>
+            {
+                cancellation.Cancel();
+                return new StartupChild("error loading model", exited: true);
+            }
+        };
+        using var storage = new Scratch();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            launcher.Factory(storage.Path).StartAsync(Settings, "model", cancellation.Token));
+
+        Assert.Equal("Vulkan1", Assert.Single(launcher.Attempts));
+        Assert.True(Assert.Single(launcher.Children).Disposed);
+        Assert.Empty(Directory.EnumerateFiles(storage.Path));
+    }
+
+    [Fact]
+    public void WindowsVulkanCatalogReturnsValidDeviceTypesWhenVulkanIsPresent()
+    {
+        var types = new WindowsVulkanDeviceCatalog().GetDeviceTypes();
+        output.WriteLine($"Detected {types.Count} Vulkan device(s):");
+        foreach (var entry in types)
+        {
+            output.WriteLine($"  {entry.Key} => {entry.Value}");
+            Assert.False(string.IsNullOrWhiteSpace(entry.Key));
+            Assert.True(Enum.IsDefined(entry.Value));
+        }
     }
 
     [Fact]
@@ -176,6 +397,80 @@ public sealed class RuntimeTests
         await child.Exited.WaitAsync(timeout.Token);
         await descendant.WaitForExitAsync(timeout.Token);
         Assert.True(descendant.HasExited);
+    }
+
+    private static async Task RespondHealthyAsync(Socket listener, CancellationToken cancellation)
+    {
+        using var connection = await listener.AcceptAsync(cancellation);
+        await using var stream = new NetworkStream(connection);
+        using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+        Assert.Equal("GET /health HTTP/1.1", await reader.ReadLineAsync(cancellation));
+        while (!string.IsNullOrEmpty(await reader.ReadLineAsync(cancellation))) { }
+        const string body = "{\"status\":\"ok\"}";
+        string response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+            body.Length + "\r\n\r\n" + body;
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(response), cancellation);
+    }
+
+    private sealed class StartupLauncher : IChildLauncher, ILoopbackOwner, IVulkanDeviceCatalog
+    {
+        public Func<string, int, StartupChild> Launch { get; set; } = null!;
+        public List<string> Attempts { get; } = [];
+        public List<StartupChild> Children { get; } = [];
+
+        public LlamaFactory Factory(string keyDirectory) => new("llama-server.exe", keyDirectory, this, this, this);
+
+        public IChildProcess Start(string executable, IReadOnlyList<string> arguments)
+        {
+            if (arguments.SequenceEqual(["--list-devices"]))
+                return new StartupChild("  Vulkan0: Integrated (8192 MiB, 7200 MiB free)\n" +
+                    "  Vulkan1: Discrete (6144 MiB, 5800 MiB free)\n", exited: true);
+
+            Assert.All(Children, child => Assert.True(child.Disposed));
+            var args = arguments.ToList();
+            string device = args[args.IndexOf("--device") + 1];
+            int port = int.Parse(args[args.IndexOf("--port") + 1]);
+            Assert.True(File.Exists(args[args.IndexOf("--api-key-file") + 1]));
+            Attempts.Add(device);
+            var process = Launch(device, port);
+            Children.Add(process);
+            return process;
+        }
+
+        public IReadOnlyDictionary<string, VulkanDeviceType> GetDeviceTypes() => new Dictionary<string, VulkanDeviceType>
+        {
+            ["Integrated"] = VulkanDeviceType.IntegratedGpu,
+            ["Discrete"] = VulkanDeviceType.DiscreteGpu
+        };
+
+        public bool IsOwner(int pid, IPEndPoint server, IPEndPoint client) =>
+            pid == StartupChild.ProcessId && IPAddress.IsLoopback(server.Address) && IPAddress.IsLoopback(client.Address);
+    }
+
+    private sealed class StartupChild : IChildProcess
+    {
+        private readonly TaskCompletionSource exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public const int ProcessId = 42;
+        public int Id => ProcessId;
+        public Stream Output { get; }
+        public Task Exited => exit.Task;
+        public bool Disposed { get; private set; }
+
+        public StartupChild(string log, bool exited = false)
+        {
+            Output = new MemoryStream(Encoding.UTF8.GetBytes(log));
+            if (exited)
+                exit.SetResult();
+        }
+
+        public void Stop() => exit.TrySetResult();
+
+        public async ValueTask DisposeAsync()
+        {
+            Stop();
+            await Output.DisposeAsync();
+            Disposed = true;
+        }
     }
 }
 

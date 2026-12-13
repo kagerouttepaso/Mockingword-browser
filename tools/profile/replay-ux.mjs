@@ -11,7 +11,7 @@ import { openReplayPage, readMockingwordPairs } from '../lib/replay-page.mjs';
 import { qualityStats } from './replay-quality.mjs';
 import { installUxRecorder } from './replay-ux-dom.mjs';
 import { mockingwordObservation, sakuttoObservation } from './replay-ux-observation.mjs';
-import { analyzeUx, answerAt, dispatchDiagnostics, sentenceTimes, summarizeUxRuns, taskTimings, unchangedUxItems } from './replay-ux-analysis.mjs';
+import { analyzeUx, answerAt, dispatchDiagnostics, revertedUxItems, sentenceTimes, summarizeUxRuns, taskTimings, unchangedUxItems } from './replay-ux-analysis.mjs';
 import { browserStatus, launchUx, prepareMockVariant, prepareSakutto, prepareUxModels, setupUx, startUxTranslation } from './replay-ux-adapters.mjs';
 
 const source = fileURLToPath(new URL('../../extension/', import.meta.url));
@@ -153,18 +153,22 @@ async function measure(testCase, variant, models, parallel, timeoutMs) {
         throw new Error('Mockingword の送信・生成の診断ログを取得できません');
       }
       const nativePairs = variant.sakutto ? [] : await readMockingwordPairs(browser, page.session);
+      const mockingword = variant.sakutto ? null : qualityStats(nativePairs, traces, variant);
+      if (variant.helper && mockingword.cutGenerations === null) {
+        throw new Error('ネイティブの生成結果が不足しているため打ち切りを判定できません');
+      }
       const pairs = record.inventory.map((row) => ({ source: row.source, translation: row.rendered }));
       const finalStatus = await browserStatus(browser, variant, parallel);
       if (finalStatus.parallel !== status.parallel || (variant.helper && finalStatus.runtimeId !== status.runtimeId)) {
         throw new Error('計測中に翻訳の実行条件が変わりました');
       }
       model.assertHealthy();
-      return { case: testCase.id, variant: variant.name, fixtureSha256: testCase.sha256,
+      return { case: testCase.id, variant: variant.name, fixtureUrl: testCase.fixture.main, fixtureSha256: testCase.sha256,
         inventorySha256: signature(record), version, extensionVersion: variant.version, gpu, model: model.snapshot(), status, finalStatus, bounds: page.bounds,
         wallMs: Date.now() - launchedAt, native: native || null, record, ux, traces, taskResult,
-        run: { totalMs: ux.totalMs, pairs }, quality: { unchanged: unchangedUxItems(record.inventory),
+        run: { totalMs: ux.totalMs, pairs }, quality: { unchanged: unchangedUxItems(record.inventory), reverted: revertedUxItems(record.inventory),
           unmapped: record.inventory.filter((row) => row.completeAt !== null && !row.evidence.output).map(({ id, tag, source }) => ({ id, tag, source })),
-          mockingword: variant.sakutto ? null : qualityStats(nativePairs, traces) },
+          mockingword },
         dispatch: variant.sakutto || variant.helper ? null : dispatchDiagnostics(traces, record.startAt, record.observedAt, status.parallel) };
     } finally { await page.close(); }
   } finally { await browser.close(); }
@@ -200,6 +204,7 @@ export async function runUxReplay(args) {
     const fixture = readMhtml(file);
     const sha256 = hash(fs.readFileSync(file));
     if (!fixture.parts.has(fixture.main)) throw new Error(`${files[id]} のページ本文がありません`);
+    console.log(`${id} の保存ページ：${fixture.main}（${files[id]}）`);
     const task = tasks?.[id];
     if (tasks && (!task?.opening || !task.destination)) throw new Error(id + ' の操作条件がありません');
     for (const terms of [task?.openingTerms, task?.answerTerms]) {

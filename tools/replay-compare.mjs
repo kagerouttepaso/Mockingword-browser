@@ -4,7 +4,7 @@
 //   参照には「1段落ずつ」（PLaMo の SaaS と同じ段落単位）の版や、2B の版を使う。正解訳ではないので、差の大きい段落は対訳で読んで判断する。
 import fs from 'node:fs';
 import path from 'node:path';
-import { qualityStats, scoreAgainst } from './profile/replay-quality.mjs';
+import { nativeCutCount, qualityStats, scoreAgainst } from './profile/replay-quality.mjs';
 
 const args = process.argv.slice(2);
 const out = args.includes('--out') ? args[args.indexOf('--out') + 1] : null;
@@ -12,8 +12,13 @@ const files = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--ou
 if (files.length < 2) { console.log('使い方：node tools/replay-compare.mjs <参照.json> <版A.json> [...] [--out 対訳.md]'); process.exit(2); }
 const load = (file) => {
   const result = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const quality = result.ux ? result.quality?.mockingword : result.quality ?? qualityStats(result.run.pairs, result.traces);
+  // 古いネイティブ計測の集計値は、生成ログが無くても0件になっていた。
+  if (quality && (result.status?.runtimeId || result.device === 'native')) {
+    quality.cutGenerations = nativeCutCount(result.traces ?? []);
+  }
   return { name: path.basename(path.dirname(file)) + '/' + path.basename(file, '.json'), pairs: result.run.pairs,
-    quality: result.quality ?? (result.ux ? null : qualityStats(result.run.pairs, result.traces)),
+    quality,
     totalMs: result.run.totalMs, inventorySha256: result.inventorySha256, fixtureSha256: result.fixtureSha256 };
 };
 const [ref, ...cands] = files.map(load);
@@ -26,7 +31,7 @@ const details = [];
 for (const c of [ref, ...cands]) {
   const s = scoreAgainst(ref.pairs, c.pairs), q = c.quality;
   const total = Number.isFinite(c.totalMs) ? `${(c.totalMs / 1000).toFixed(1)}秒` : '未到達';
-  lines.push(`| ${c.name} | ${s.chrF ?? '—'} | ${s.same}/${s.paragraphs} | ${q?.requests ?? '—'} | ${q?.fallbackRequests ?? '—'} | ${q?.cutGenerations ?? '—'} | ${q?.brokenMarks ?? '—'} | ${q?.untranslated ?? '—'} | ${total} |`);
+  lines.push(`| ${c.name} | ${s.chrF ?? '—'} | ${s.same}/${s.paragraphs} | ${q?.requests ?? '—'} | ${q?.fallbackRequests ?? '—'} | ${q?.cutGenerations ?? '未計測'} | ${q?.brokenMarks ?? '—'} | ${q?.untranslated ?? '—'} | ${total} |`);
   if (c !== ref) details.push('', `## ${c.name}：参照との差が大きい段落`, '', '| chrF | 原文 | 参照 | この版 |', '| ---: | --- | --- | --- |', ...s.worst.filter((w) => w.score < 100).map((w) => `| ${w.score.toFixed(0)} | ${cell(w.source)} | ${cell(w.reference)} | ${cell(w.candidate)} |`));
 }
 console.log(lines.join('\n'));

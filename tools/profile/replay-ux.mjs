@@ -11,7 +11,7 @@ import { openReplayPage, readMockingwordPairs } from '../lib/replay-page.mjs';
 import { qualityStats } from './replay-quality.mjs';
 import { installUxRecorder } from './replay-ux-dom.mjs';
 import { mockingwordObservation, sakuttoObservation } from './replay-ux-observation.mjs';
-import { analyzeUx, dispatchDiagnostics, summarizeUxRuns, unchangedUxItems } from './replay-ux-analysis.mjs';
+import { analyzeUx, answerAt, dispatchDiagnostics, sentenceTimes, summarizeUxRuns, taskTimings, unchangedUxItems } from './replay-ux-analysis.mjs';
 import { browserStatus, launchUx, prepareMockVariant, prepareSakutto, prepareUxModels, setupUx, startUxTranslation } from './replay-ux-adapters.mjs';
 
 const source = fileURLToPath(new URL('../../extension/', import.meta.url));
@@ -60,7 +60,7 @@ async function openUxPage(browser, testCase, adapter, onConsole, readMockingword
     const contextId = readMockingwordState ? await mockingwordContext(browser, page) : undefined;
     const state = readMockingwordState ? `(await import(chrome.runtime.getURL('page/state.js'))).state` : '';
     const inventory = await browser.eval(page.session,
-      `(async () => (${installUxRecorder.toString()})((${adapter.toString()})(${state})))()`, contextId);
+      `(async () => (${installUxRecorder.toString()})((${adapter.toString()})(${state}), ${JSON.stringify(testCase.task ?? null)}))()`, contextId);
     if (!inventory.total || !inventory.screen) throw new Error('訳す対象が無いか、初期画面に収まっていません');
     const actual = inventory.metadata.viewport.join('x');
     const expected = testCase.viewport ? `${testCase.viewport.width}x${testCase.viewport.height}` : testCase.maxViewport;
@@ -98,7 +98,39 @@ async function measure(testCase, variant, models, parallel, timeoutMs) {
     const page = await openUxPage(browser, testCase, adapter,
       (entry) => { if (entry.text.startsWith(LOG_TAG)) consoles.push(entry); }, !variant.sakutto);
     try {
+      const point = async (which) => {
+        const pos = await browser.eval(page.session, `window.__uxReplay.point(${JSON.stringify(which)})`, page.contextId);
+        await browser.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...pos }, page.session);
+      };
+      if (testCase.task?.pointer) {
+        await point('opening');
+        await sleep(400);
+      }
       await startUxTranslation(browser, variant, page);
+      let action;
+      if (testCase.task) {
+        const evaluate = (expression) => browser.eval(page.session, expression, page.contextId);
+        const read = await browser.waitFor(async () => {
+          const row = await evaluate('window.__uxReplay.opening()');
+          return testCase.task.openingTerms ? answerAt(row.displayChanges, testCase.task.openingTerms) : sentenceTimes(row).viewport;
+        }, timeoutMs, 40);
+        if (!read) throw new Error('操作前の本文の第1文に到達しませんでした');
+        action = await evaluate('window.__uxReplay.navigate()');
+        if (action.click) {
+          await browser.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...action.click }, page.session);
+          for (const type of ['mousePressed', 'mouseReleased']) {
+            await browser.send('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, ...action.click }, page.session);
+          }
+        }
+        const arrival = await browser.waitFor(async () => {
+          const seen = await evaluate('window.__uxReplay.arrival()');
+          return seen.visible && (testCase.task.anchor ? seen.hash === testCase.task.anchor : seen.y !== action.before) && seen;
+        }, 3000, 20);
+        if (!arrival) throw new Error('操作後の目的の本文が画面に現れませんでした');
+        action.arrival = arrival;
+        action.openingAt = read;
+        if (testCase.task.pointer) await point('destination');
+      }
       const native = await browser.waitFor(async () => variant.sakutto
         ? browser.eval(page.session, `(() => {
           const {sakuttoState: state, sakuttoProgress: progress} = document.documentElement.dataset;
@@ -108,6 +140,12 @@ async function measure(testCase, variant, models, parallel, timeoutMs) {
       await sleep(350);
       const record = await browser.eval(page.session, snapshot, page.contextId);
       const ux = analyzeUx(record);
+      let taskResult;
+      if (action) {
+        const dest = record.inventory.find((r) => r.source.startsWith(testCase.task.destination));
+        taskResult = { ...testCase.task, ...action, ...taskTimings(record.startAt, dest, action, testCase.task.answerTerms),
+          outputs: await browser.eval(page.session, 'window.__uxReplay.targetOutputs()', page.contextId) };
+      }
       const traces = variant.sakutto ? [] : (await message(browser, { type: 'logs-get' })).logs;
       const browserGenerated = traces.some((event) => event.acquiredAt);
       if (variant.helper && browserGenerated) throw new Error('ネイティブの計測中にブラウザー内で翻訳しました');
@@ -123,7 +161,7 @@ async function measure(testCase, variant, models, parallel, timeoutMs) {
       model.assertHealthy();
       return { case: testCase.id, variant: variant.name, fixtureSha256: testCase.sha256,
         inventorySha256: signature(record), version, extensionVersion: variant.version, gpu, model: model.snapshot(), status, finalStatus, bounds: page.bounds,
-        wallMs: Date.now() - launchedAt, native: native || null, record, ux, traces,
+        wallMs: Date.now() - launchedAt, native: native || null, record, ux, traces, taskResult,
         run: { totalMs: ux.totalMs, pairs }, quality: { unchanged: unchangedUxItems(record.inventory),
           unmapped: record.inventory.filter((row) => row.completeAt !== null && !row.evidence.output).map(({ id, tag, source }) => ({ id, tag, source })),
           mockingword: variant.sakutto ? null : qualityStats(nativePairs, traces) },
@@ -137,7 +175,7 @@ export async function runUxReplay(args) {
     fixtures: { type: 'string' }, out: { type: 'string' }, pages: { type: 'string' }, variants: { type: 'string' },
     rounds: { type: 'string', default: '5' }, parallel: { type: 'string', default: '8' }, timeout: { type: 'string', default: '180' },
     sakutto: { type: 'string' }, 'sakutto-model': { type: 'string' }, inventory: { type: 'boolean' },
-    baseline: { type: 'string' }, 'native-manifest': { type: 'string' },
+    baseline: { type: 'string' }, candidate: { type: 'string' }, 'native-manifest': { type: 'string' }, 'reading-tasks': { type: 'string' },
     'max-only': { type: 'boolean' }, 'max-viewport': { type: 'string' },
     'extra-parallel': { type: 'string' }, 'extra-parallel-pages': { type: 'string' },
   } });
@@ -156,12 +194,26 @@ export async function runUxReplay(args) {
   if (extraParallel !== null && (!extraPages.length || !names.includes('default') || extraParallel === parallel)
     || extraPages.length && extraParallel === null) throw new Error('追加条件には default と、異なる同時実行数、対象ページを指定してください');
   const timeoutMs = positive(values.timeout, '制限時間（秒）') * 1000;
+  const tasks = values['reading-tasks'] && JSON.parse(fs.readFileSync(values['reading-tasks'], 'utf8'));
   const cases = pickList(values.pages, Object.keys(files), 'ページ').flatMap((id) => {
     const file = path.join(values.fixtures, files[id]);
     const fixture = readMhtml(file);
     const sha256 = hash(fs.readFileSync(file));
     if (!fixture.parts.has(fixture.main)) throw new Error(`${files[id]} のページ本文がありません`);
-    const main = { id, fixture, sha256, viewport: null, maxViewport };
+    const task = tasks?.[id];
+    if (tasks && (!task?.opening || !task.destination)) throw new Error(id + ' の操作条件がありません');
+    for (const terms of [task?.openingTerms, task?.answerTerms]) {
+      if (terms !== undefined && (!Array.isArray(terms) || !terms.length || terms.some((synonyms) =>
+        !Array.isArray(synonyms) || !synonyms.length || synonyms.some((term) => typeof term !== 'string' || !term.trim())))) {
+        throw new Error(id + ' の判定語は、空でない言い換えの配列で指定してください');
+      }
+    }
+    const viewport = task?.viewport;
+    if (viewport && ![viewport.width, viewport.height].every((v) => Number.isSafeInteger(v) && v > 0)) {
+      throw new Error(id + ' のビューポートには正の整数の幅と高さが必要です');
+    }
+    const main = { id, fixture, sha256, viewport: viewport ?? null, maxViewport, task };
+    if (viewport) return [main];
     return id === 'github' && !values['max-only'] ? [main, { ...main, id: 'github-1200x800', viewport: legacy }] : [main];
   });
   const out = path.resolve(values.out);
@@ -184,7 +236,7 @@ export async function runUxReplay(args) {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mockingword-ux-'));
   try {
     const baseVariants = names.map((name) => name === 'sakutto' ? prepareSakutto(values.sakutto)
-      : prepareMockVariant(name === 'baseline' ? path.resolve(values.baseline) : source, name, tempRoot, nativeKey));
+      : prepareMockVariant(name === 'baseline' ? path.resolve(values.baseline) : path.resolve(values.candidate ?? source), name, tempRoot, nativeKey));
     const models = await prepareUxModels({ mock: names.some((name) => name !== 'sakutto'), source,
       sakuttoFile: includesSakutto ? values['sakutto-model'] : null });
     const suite = {};
@@ -204,6 +256,10 @@ export async function runUxReplay(args) {
           if (result.inventorySha256 !== expected) throw new Error(`${testCase.id} の画面設定または分母が一致しません。原始結果を確認してください`);
           results[variant.name].push(result);
           const { all } = result.ux.counts;
+          if (result.taskResult) {
+            const t = result.taskResult;
+            console.log(`  最初の情報 ${fmt(t.openingMs)}・移動後の第1文 ${fmt(t.afterActionMs)}・目的の答え ${fmt(t.answerMs)}`);
+          }
           console.log(`  最初の文 ${fmt(result.ux.firstViewportSentenceMs)}・画面内の各段落 ${fmt(result.ux.initialParagraphReadMs)}・スクロール後の各段落 ${fmt(result.ux.scrolledParagraphReadMs)}・全体の完了 ${fmt(result.ux.totalMs)}・網羅 ${all.translated}/${all.total}・原文と同じ ${result.quality.unchanged.count}件${result.native ? '' : '・拡張の終了通知なし'}`);
         }
       }

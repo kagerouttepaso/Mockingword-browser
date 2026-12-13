@@ -1,4 +1,4 @@
-export function installUxRecorder(adapter) {
+export function installUxRecorder(adapter, task) {
   const boundary = 'body, main, article, section, header, footer, nav, aside, div, p, h1, h2, h3, h4, h5, h6, [role=heading], li, dt, dd, th, td, blockquote, figcaption, caption, summary, button, label, [role=menuitem], [role=tab]';
   const excluded = 'script, style, template, noscript, svg, math, pre, code, kbd, samp, textarea, select, input, [contenteditable=true]';
   const excludedOriginal = new WeakSet(document.querySelectorAll('[translate=no]'));
@@ -93,6 +93,16 @@ export function installUxRecorder(adapter) {
     available: [screen.availWidth, screen.availHeight], devicePixelRatio, windowPosition: [screenX, screenY],
     charset: document.characterSet, title: document.title, height: document.documentElement.scrollHeight };
   const initialScreen = inventory.filter((row) => row.initial === 'viewport');
+  // 対象は翻訳前に決める。訳文の揺れやスクロール後の並びで別の段落を数えない。
+  function target(prefix) {
+    const matches = [...entries].flatMap(([element, records]) => records.filter(({ row }) => row.source.startsWith(prefix))
+      .map(({ row, anchor }) => ({ element, row, anchor })));
+    if (!prefix || matches.length !== 1) throw new Error('読みたい項目を一意に特定できません');
+    return matches[0];
+  }
+  const opening = task && target(task.opening);
+  const destination = task && target(task.destination);
+  if (opening && opening.row.initial !== 'viewport') throw new Error('読み始める項目が画面外です');
   const events = [];
   const waiting = new Set();
   let framePending = false;
@@ -140,7 +150,7 @@ export function installUxRecorder(adapter) {
     }
   }
   function tryScroll() {
-    if (scrollAttempted || !initialScreen.length || initialScreen.some((row) => row.completeAt === null)) return;
+    if (task || scrollAttempted || !initialScreen.length || initialScreen.some((row) => row.completeAt === null)) return;
     scrollAttempted = true;
     const before = scrollY;
     const at = now();
@@ -177,6 +187,49 @@ export function installUxRecorder(adapter) {
     attributeFilter: adapter.attributes, attributeOldValue: true });
   window.__uxReplay = {
     start: () => (startAt = now()),
+    opening: () => opening.row,
+    targetOutputs() {
+      return [opening, destination].map(({ element }) => adapter.outputs(element).map((span) => ({
+        text: norm(span.textContent),
+        code: [...span.querySelectorAll('code')].map((code) => norm(code.textContent)),
+        links: [...span.querySelectorAll('a[href]')].map((a) => a.href),
+      })));
+    },
+    point(which) {
+      const { element, anchor } = which === 'opening' ? opening : destination;
+      const nodes = collectGroups(element, true).get(anchor) ?? [];
+      for (const node of nodes) {
+        range.selectNodeContents(node);
+        for (const r of range.getClientRects()) {
+          const x = Math.max(0, r.left) + 2, y = (r.top + r.bottom) / 2;
+          if (r.width > 3 && x < innerWidth && y > 0 && y < innerHeight && element.contains(document.elementFromPoint(x,y))) return { x, y };
+        }
+      }
+      throw new Error('対象の本文にポインターを置けません');
+    },
+    navigate() {
+      const before = scrollY;
+      const at = now();
+      if (task.anchor) {
+        const url = new URL(location.href);
+        url.hash = task.anchor;
+        for (const link of document.links) {
+          if (link.href !== url.href || link.closest('h1,h2,h3,h4,h5,h6')) continue;
+          for (const r of link.getClientRects()) {
+            const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+            if (link.contains(document.elementFromPoint(x, y))) return { at, before, click: { x, y } };
+          }
+        }
+        throw new Error('画面内でクリックできる目次リンクが見つかりません');
+      } else {
+        destination.element.scrollIntoView({ block: 'center', behavior: 'instant' });
+      }
+      return { at, before };
+    },
+    arrival() {
+      const nodes = collectGroups(destination.element, true).get(destination.anchor) ?? [];
+      return { at: now(), y: scrollY, hash: location.hash, visible: visibility(nodes, false) === 'viewport', text: readText(nodes) };
+    },
     snapshot() {
       const pending = observer.takeRecords();
       if (pending.length) observe(pending);

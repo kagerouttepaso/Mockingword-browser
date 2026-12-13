@@ -26,7 +26,7 @@ function hasTranslatedSentence(source, display) {
   return false;
 }
 
-function sentenceTimes(row) {
+export function sentenceTimes(row) {
   const changes = row.displayChanges;
   const found = changes.filter(({ text, position }) => position !== 'hidden' && hasTranslatedSentence(row.source, text));
   const fallback = row.paragraph && row.completeAt !== null && row.evidence?.output && !sentenceEnds(row.rendered).length;
@@ -35,6 +35,25 @@ function sentenceTimes(row) {
     readable: found[0]?.at ?? (fallback && finalPosition !== 'hidden' ? row.completeAt : null),
     viewport: found.find(({ position }) => position === 'viewport')?.at ?? (fallback && finalPosition === 'viewport' ? row.completeAt : null),
   };
+}
+
+/** 欲しい情報を表す語が全部、画面内の同じ表示に揃った時刻。各条件には言い換えを指定できる。 */
+export function answerAt(changes, terms) {
+  return changes.find((c) => c.position === 'viewport' && terms.every(
+    (synonyms) => synonyms.some((word) => c.text.includes(word))))?.at ?? null;
+}
+
+/** 移動前に訳されていた本文は、移動して実際に見えた時点で初めて読める。 */
+export function taskTimings(startAt, dest, action, answerTerms) {
+  const { at, text } = action.arrival;
+  const changes = [{ at, text, position: 'viewport' }, ...dest.displayChanges.filter((c) => c.at > at)];
+  const translatedAt = sentenceTimes({ ...dest, displayChanges: changes }).viewport;
+  const openingMs = Math.round(action.openingAt - startAt);
+  const afterActionMs = translatedAt === null ? null : Math.round(Math.max(at, translatedAt) - action.at);
+  const answeredAt = answerTerms && answerAt(changes, answerTerms);
+  const answerMs = Number.isFinite(answeredAt) ? Math.round(answeredAt - action.at) : null;
+  return { openingMs, afterActionMs, waitMs: readingWait(openingMs, afterActionMs), answerMs,
+    waitToAnswerMs: readingWait(openingMs, answerMs) };
 }
 
 export function analyzeUx({ startAt, observedAt, scroll, inventory, events }) {
@@ -141,6 +160,12 @@ function range(values) {
 export function summarizeUxRuns(results) {
   return Object.fromEntries(Object.entries(results).map(([name, runs]) => [name, {
     rounds: runs.length, nativeCompleted: runs.filter((run) => run.native).length,
+    ...(runs.some((run) => run.taskResult) ? { task: Object.fromEntries(
+      ['openingMs', 'afterActionMs', 'answerMs', 'waitToAnswerMs'].map((key) => {
+        const values = runs.map(({ taskResult: task }) => key === 'waitToAnswerMs'
+          ? readingWait(task?.openingMs, task?.answerMs) : task?.[key]);
+        return [key, { reached: values.filter(Number.isFinite).length, ...range(values) }];
+      })) } : {}),
     coverage: runs.map((run) => run.ux.counts.all),
     ms: Object.fromEntries(uxMetricKeys.map((key) => {
       const values = runs.map(({ ux }) => key === 'readingWaitMs'

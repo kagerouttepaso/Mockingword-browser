@@ -125,9 +125,17 @@ export function onScreen(para) {
   return !!r && r.bottom > 0 && r.top < window.innerHeight;
 }
 
-/** 画面内の本文の見出し・第1段落か。この訳を待つ間は、画面外だけのバッチを後回しにする。 */
-export function isFront(para) {
-  return READING_TIER[para.kind ?? 'body'] <= READING_TIER.lead && regionOf(para) !== 'nav' && onScreen(para);
+/** 次の1画面で読む本文。メニュー・ボタン・注記は通常の優先順でまとめて訳す。 */
+export function inNextViewport(para) {
+  if (regionOf(para) === 'nav' || linky(para) || !['heading', 'lead', 'body'].includes(para.kind)) return false;
+  const r = rectOf(para);
+  return !!r && r.top >= window.innerHeight && r.top < 2 * window.innerHeight;
+}
+
+/** 読み始める位置。訳し直し中はすでに表示中の訳を読める。 */
+export function waitingForLead(para) {
+  return !para.trSpan?.isConnected && READING_TIER[para.kind ?? 'body'] <= READING_TIER.lead
+    && regionOf(para) !== 'nav' && onScreen(para);
 }
 
 /** 順番の点数。ページから消えたら Infinity。 */

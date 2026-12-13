@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeUx, summarizeUxRuns, unchangedUxItems } from './replay-ux-analysis.mjs';
+import { analyzeUx, summarizeUxRuns, taskTimings, unchangedUxItems } from './replay-ux-analysis.mjs';
+
+test('移動先の第1文と求める答えの待ちを分け、画面外で出た訳を待ち時間の短縮に数えない', () => {
+  const row = { source: 'A description.', paragraph: true, completeAt: 170, rendered: '原因。復元して再開。',
+    displayChanges: [{ at: 110, position: 'shown', text: '原因。復元して再開。' },
+      { at: 160, position: 'viewport', text: '原因。復元して再開。' }] };
+  const action = { at: 130, openingAt: 120, arrival: { at: 135, text: '原因。' } };
+  assert.deepEqual(taskTimings(100, row, action, [['復旧', '復元'], ['再開']]),
+    { openingMs: 20, afterActionMs: 5, waitMs: 25, answerMs: 30, waitToAnswerMs: 50 });
+  assert.equal(taskTimings(100, row, action, [['未到達']]).answerMs, null);
+});
 import { mockingwordObservation, sakuttoObservation } from './replay-ux-observation.mjs';
 
 test('Mockingwordの途中表示を除き、DOMの再書き込みなしで確定した原文と同じ訳も数える', () => {

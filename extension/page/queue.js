@@ -9,7 +9,7 @@ import { connected, regroup } from './para.js';
 import { barHasError, barMessage, setBarDone, showBar, updateBar } from './bar.js';
 import { clearNotice } from './bubble.js';
 import { apply, applyPartial, clearPartial, setWorking } from './write.js';
-import { isFront, markReading, onScreen, priority } from './priority.js';
+import { inNextViewport, markReading, onScreen, priority, waitingForLead } from './priority.js';
 import { debug, log, notify, seconds, send, state, tokensPerSecond, trace } from './state.js';
 
 /** ページの短い項目をDOMのバッチで訳す。交互計測ではここだけfalseにすると従来の8行・400字へ戻る。 */
@@ -51,7 +51,7 @@ function busyTexts() {
 }
 
 /** 訳を待つ段落から、優先度の高い順に1バッチを取り出す。同じ文は1回だけ入れ、残りは訳の届くのを待たせる。 */
-function nextChunk(viewportOnly) {
+function nextChunk(freeSlot) {
   const scored = [];
   for (const para of state.pending) {
     const p = priority(para);
@@ -80,7 +80,12 @@ function nextChunk(viewportOnly) {
     definitions.forEach((p, order) => (p.group.order = order));
   }
   const batches = GROUP_CHUNKING ? groupedChunk(candidates, { contextItems: [...state.all, ...candidates] }) : chunk(candidates);
-  const selected = (viewportOnly ? batches.find((batch) => batch.some(onScreen)) : batches[0]) ?? [];
+  // 実行枠では現在の画面、次の画面の本文の順。先行送信は次のスクロールで順番を選び直せるように制限する。
+  let selected = freeSlot ? batches.find((batch) => batch.some(onScreen)) : batches[0];
+  if (!selected && freeSlot && ![...state.chunks.values()].some((c) => !c.cancelling && c.paras.some(waitingForLead))) {
+    selected = batches.find((batch) => batch.some(inNextViewport)) ?? batches[0];
+  }
+  selected ??= [];
   const chosen = new Set(selected);
   for (const para of selected) busy.add(para.text);
   for (const [, para] of scored) {
@@ -127,7 +132,7 @@ export async function enqueue(paras) {
     updateBar();
     let r;
     try {
-      r = await send({ type: MSG.CACHE_LOOKUP, texts: misses.map((p) => p.text), target: state.target }).catch(() => null);
+      r = await send({ type: MSG.CACHE_LOOKUP, texts: misses.map((p) => p.text), target: state.target, preserveLogFields: true }).catch(() => null);
     } finally {
       state.looking -= misses.length;
     }
@@ -151,35 +156,23 @@ export async function enqueue(paras) {
   finishIfDone();
 }
 
-/** 訳し始めに送ったバッチ。これが返るまでは画面内の段落を含むバッチで空き枠を使う。 */
-let firstBatch = null;
 const requests = new Map();
 
-/** 優先順の先頭を最初に送り、空き枠には画面内の続きを送る。画面外だけのバッチは最初の返事まで待つ。 */
+/** 空き枠には読んでいる画面と続きの本文を送る。画面内の生成中は枠の内側で送る。 */
 export function pump() {
-  if (firstBatch?.generation !== state.generation) firstBatch = null;
   while (!state.halted && state.mode !== 'orig' && state.pending.size > 0) {
-    const first = state.chunks.get(firstBatch?.id);
-    const viewportOnly = (first && !first.cancelling) || frontBusy();
-    const limit = workers + (viewportOnly ? 0 : PREFETCH_BATCHES);
-    if (state.chunks.size >= limit) break;
-    const chunk = nextChunk(viewportOnly);
+    const freeSlot = state.chunks.size < workers;
+    if (!freeSlot && (state.chunks.size >= workers + PREFETCH_BATCHES ||
+      [...state.chunks.values()].some((c) => !c.cancelling && c.paras.some(onScreen)))) break;
+    const chunk = nextChunk(freeSlot);
     if (chunk.length === 0) break;
     const run = runChunk(chunk, state.generation);
-    firstBatch ??= { id: state.seq, generation: state.generation }; // runChunk は最初の await の前に番号を振る
     run.finally(() => {
       pump();
       finishIfDone();
     });
   }
-  if (state.pending.size === 0 && state.chunks.size === 0) firstBatch = null;
   report();
-}
-
-/** 画面内の見出し・第1段落を含むバッチを訳しているか。 */
-function frontBusy() {
-  for (const c of state.chunks.values()) if (c.generation === state.generation && !c.cancelling && c.paras.some(isFront)) return true;
-  return false;
 }
 
 async function runChunk(chunk, generation) {
@@ -195,7 +188,7 @@ async function runChunk(chunk, generation) {
   let response;
   try {
     const request = requestTranslation(
-      (options) => chrome.runtime.connect(options), { type: MSG.TRANSLATE_BATCH, id, texts, target: state.target }, {
+      (options) => chrome.runtime.connect(options), { type: MSG.TRANSLATE_BATCH, id, texts, target: state.target, preserveLogFields: true }, {
         onProgress: ({ lines }) => showPartial(id, lines),
         onRetry() {
           showPartial(id, texts.map((_, i) => ({ i, text: '', complete: false })));
@@ -283,16 +276,20 @@ export function cancelStale() {
 export function showPartial(id, lines) {
   const c = state.chunks.get(id);
   if (!c || c.cancelling || c.generation !== state.generation) return;
+  let canRead = false;
   for (const { i, text, complete } of lines) {
     const para = c.paras[i];
     if (!para || para.text !== c.texts[i]) continue;
     const update = (p) => text ? applyPartial(p, text, complete) : clearPartial(p);
+    const wasWaiting = text && state.chunks.size < workers && waitingForLead(para);
     update(para);
+    canRead ||= wasWaiting && !!para.trSpan?.isConnected;
     // 同じ文を待っている段落にも先に出す（最後の返事で確定した訳に置き換わる）。
     for (const w of waiting.get(`${c.generation}\n${c.texts[i]}`) ?? []) {
       if (w.text === c.texts[i]) update(w);
     }
   }
+  if (canRead && state.pending.size) pump();
 }
 
 /** 訳を待つ段落も送ったバッチも無くなったら、「訳し終えました」を出す（最初のページ全体だけ）。 */

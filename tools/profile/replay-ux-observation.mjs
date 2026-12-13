@@ -2,6 +2,7 @@ export function mockingwordObservation(state) {
   const original = '[data-plamo-orig=done], [data-plamo-orig=partial], [data-plamo-hide]';
   return {
     original,
+    outputs: (element) => [...element.querySelectorAll('.plamo-tr')],
     attributes: ['data-plamo-orig', 'data-plamo-hide'],
     checkAfterPaint: !!state,
     inspect(node) {
@@ -23,6 +24,7 @@ export function sakuttoObservation() {
   const applied = new WeakMap();
   return {
     attributes: [id, pending],
+    outputs: (element) => [element],
     observe(records) {
       const paints = new Map();
       for (const record of records) {

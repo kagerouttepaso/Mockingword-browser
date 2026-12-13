@@ -68,7 +68,7 @@ const handlers = {
     try {
       const options = withTarget(await settings(), message);
       await markUse();
-      const r = await translateBatch(message.texts, { ...options, requestId, onPreview, pageBatch: true });
+      const r = await translateBatch(message.texts, { ...options, requestId, onPreview, pageBatch: true, preserveLogFields: message.preserveLogFields });
       addLog(LOG_SOURCE.background, '完了', { requestId, ms: Date.now() - t0, requests: r.stats.requests, fallback: r.stats.fallback });
       await markUse();
       return { ok: true, model: options.model, ...r };
@@ -110,7 +110,7 @@ const handlers = {
     return { ok: true, model: options.model, target: options.target, text, tokens, genMs: firstAt ? Date.now() - firstAt : 0 };
   },
   async [MSG.CACHE_LOOKUP](message, _sender, options) {
-    const results = await lookupCached(message.texts, withTarget(options, message));
+    const results = await lookupCached(message.texts, { ...withTarget(options, message), preserveLogFields: message.preserveLogFields });
     addLog(LOG_SOURCE.background, 'キャッシュ', { asked: message.texts.length, hits: results.filter((r) => r !== null).length });
     return { ok: true, results, model: options.model };
   },
@@ -267,7 +267,7 @@ listenForTranslations(async (message, sender, requestId, publish, onFallback) =>
   await markUse();
   const onPreview = (lines) => publish({ type: MSG.SHOW_PARTIAL, lines });
   const started = Date.now();
-  const result = await translateBatch(message.texts, { ...options, onPreview, pageBatch: true });
+  const result = await translateBatch(message.texts, { ...options, onPreview, pageBatch: true, preserveLogFields: message.preserveLogFields });
   addLog(LOG_SOURCE.background, '完了', { requestId, ms: Date.now() - started, requests: result.stats.requests, fallback: result.stats.fallback });
   await markUse();
   return { ok: true, model: options.model, ...result };

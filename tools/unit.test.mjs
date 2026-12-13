@@ -4,9 +4,11 @@ import assert from 'node:assert/strict';
 import { pageReadable, runaway, splitLong, untranslated, worthSelection, worthTranslating } from '../extension/shared/text.js';
 import { layout } from '../extension/pdf/layout.js';
 import { classifyFontFamily, DEFAULT_PAGE_FONTS, fontFileSpec, normalizePageFonts, pickFontWeights } from '../extension/shared/fonts.js';
-import { translateBatch } from '../extension/core/translator.js';
+import { lookupCached, translateBatch } from '../extension/core/translator.js';
+import { logParts } from '../extension/shared/log-text.js';
 import { cancel, CancelledError, complete, configureNative, forget, NativeFallback, streamPartial, withBrowserReleased } from '../extension/core/engine.js';
 import { decode, encode, previewLine, remainingSource } from '../extension/shared/markup.js';
+
 import { LOG_SOURCE, MSG, TRANSLATION_PORT } from '../extension/shared/messages.js';
 import { paragraphGeometry, planParagraph } from '../extension/pdf/plan.js';
 import { createPdfQueue } from '../extension/pdf/queue.js';
@@ -34,6 +36,49 @@ import { modelFiles } from '../extension/offscreen/model-files.js';
 import { requestTranslation } from '../extension/shared/translation-request.js';
 
 const pdfParas = (...texts) => texts.map((text) => ({ text, plain: text, size: 12, lines: 1 }));
+
+test('ログの値・繰り返す日時・書式を原文順で復元し、説明文は翻訳に渡す', () => {
+  const stamp = '[2026-01-23T12:30:41Z] [INFO]';
+  const id = 'b3aaed21-9b56-4be8-90bf-7a4daa03abbc';
+  const source = '<a1>Events</a1><v2/> ' + stamp + ' Connected {"count":2,...,"previous":1} '
+    + stamp + ' Selected ' + id + ' ' + stamp + ' Report {"message":"Try another input"}';
+  const parts = logParts(source);
+  assert.equal(parts.map((p) => p.text ?? p.literal).join(''), source);
+  assert.deepEqual(parts.filter((p) => p.text).map((p) => p.text),
+    ['<a1>Events</a1><v2/>', 'Connected', 'Selected', 'Report {"message":"Try another input"}']);
+  assert.equal(logParts('<c1>' + source + '</c1>'), null);
+  assert.equal(logParts('A report dated 2026-01-23 refers to ' + id), null);
+  const note = stamp + ' Sync started {"attempt":1} <- user ran a rescan';
+  const annotated = logParts(note);
+  assert.deepEqual(annotated.filter((part) => part.text).map((part) => part.text), ['Sync started', '<- user ran a rescan']);
+  assert.equal(annotated.map((part) => part.text ?? part.literal).join(''), note);
+});
+
+test('ページのログは以前のキャッシュと区別し、同じメッセージを一度生成して各記録に戻す', async (t) => {
+  const previous = globalThis.chrome;
+  t.after(() => { globalThis.chrome = previous; });
+  t.mock.method(console, 'warn', () => {});
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prompts = [];
+  globalThis.chrome = {
+    offscreen: { hasDocument: async () => true },
+    runtime: { sendMessage: async ({ prompt }) => {
+      prompts.push(prompt);
+      return { ok: true, text: prompt.includes('[INFO]') ? '以前の訳' : '接続しました。' };
+    } },
+  };
+  const options = { model: 'unit-log', pageBatch: true };
+  const page = { ...options, preserveLogFields: true };
+  const text = '[2026-01-20T10:00:00Z] [INFO] Connected {"n":0} [2026-01-20T11:00:00Z] [INFO] Connected {"n":1}';
+  await translateBatch([text], options);
+  assert.deepEqual(await lookupCached([text], page), [null]);
+  const expected = text.replaceAll('Connected', '接続しました。');
+  assert.deepEqual((await translateBatch([text], page)).results, [expected]);
+  assert.deepEqual(await lookupCached([text], page), [expected]);
+  assert.deepEqual((await translateBatch([text], page)).results, [expected]);
+  assert.equal(prompts.length, 2);
+  assert.doesNotMatch(prompts[1], /2026|"n"|INFO/);
+});
 
 test('PDFの途中表示は原文の残りを足しても、狭い段落に収めた訳文の配置を保つ', () => {
   const paragraph = { x0: 10, y: 50, bottom: 50, right: 59, size: 10, lead: 12, lines: 1, objs: ['0'],
@@ -191,6 +236,7 @@ test('UX の完了時刻と網羅率は非表示とスクロール時の対象�
   assert.equal(result.headingsAndLeadMs, 25);
   assert.equal(result.firstViewportSentenceMs, 9);
   assert.equal(result.initialParagraphReadMs, 24);
+  assert.equal(result.readingWaitMs, 44);
   assert.equal(result.scrolledParagraphReadMs, 20);
   assert.equal(result.scrollFollowMs, 20);
   assert.equal(result.shownMs, 47);

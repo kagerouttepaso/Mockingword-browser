@@ -42,6 +42,14 @@ export function prepareMockVariant(source, name, tempRoot, nativeKey) {
   const file = path.join(extension, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (nativeKey) {
+    // ネイティブでは Offscreen Document の「生成」が出ない。計測用コピーだけで要求と応答を対応付ける。
+    instrument(extension, 'background/native.js', [
+      ['const generate = createNativeEngine({', `import { addLog } from './logs.js';
+import { LOG_SOURCE } from '../shared/messages.js';
+const generate = createNativeEngine({`],
+      ['const result = await generate(options, signal, partial);', `const result = await generate(options, signal, partial);
+        addLog(LOG_SOURCE.model, '生成', { requestId: options.requestId, cut: result.cut, tokens: result.tokens, genMs: result.genMs });`],
+    ]);
     // ヘルパーが許可済みのIDで計測用コピーを開く。配布版と利用中のプロファイルには触れない。
     manifest.key = nativeKey;
     manifest.permissions = [...new Set([...manifest.permissions, 'nativeMessaging'])];

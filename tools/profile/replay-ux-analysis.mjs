@@ -106,6 +106,22 @@ export function unchangedUxItems(inventory) {
   return { count: items.length, items };
 }
 
+/** 一度訳文が出てから原文に戻った項目。最初の表示が短時間で消えた場合を対訳で追えるようにする。 */
+export function revertedUxItems(inventory) {
+  const items = [];
+  for (const row of inventory) {
+    let first;
+    for (const change of row.displayChanges) {
+      if (change.text === row.source && first) {
+        items.push({ id: row.id, position: first.position, durationMs: Math.round(change.at - first.at) });
+        break;
+      }
+      if (change.text !== row.source && japanese.test(change.text)) first ??= change;
+    }
+  }
+  return items;
+}
+
 export function dispatchDiagnostics(traces, startAt, observedAt, parallel) {
   const at = (event) => event.pageAt ?? Date.parse(event.time);
   const rel = (time) => +(time - startAt).toFixed(3);

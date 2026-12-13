@@ -16,13 +16,27 @@ export function untranslated(source, translation) {
   return (letters.match(/[A-Za-z]/g) ?? []).length / letters.length >= 0.5;
 }
 
+/** 分割した段落は1件の要求に複数の生成が対応する。記録の欠落を打ち切り0件と報告しない。 */
+export function nativeCutCount(traces) {
+  const generations = traces.filter((e) => e.source === LOG_SOURCE.model && e.event === '生成');
+  const completed = traces.filter((e) => e.source === LOG_SOURCE.background && e.event === '完了');
+  const byRequest = Map.groupBy(generations, (e) => e.requestId);
+  if (!generations.length || !completed.length || generations.some((e) => !e.requestId || typeof e.cut !== 'boolean')) return null;
+  for (const { requestId, requests } of completed) {
+    if (!requestId || !Number.isSafeInteger(requests) || requests < 0 || (byRequest.get(requestId)?.length ?? 0) < requests) return null;
+    byRequest.delete(requestId);
+  }
+  if (byRequest.size) return null;
+  return generations.filter((e) => e.cut).length;
+}
+
 /** 1回分の崩れを数える。traces は調査用のログ（Service Workerの「完了」に fallback、model の「生成」に cut が入る）。 */
-export function qualityStats(pairs, traces) {
+export function qualityStats(pairs, traces, { helper = false } = {}) {
   return {
     paragraphs: pairs.length,
     requests: traces.filter((e) => e.source === LOG_SOURCE.background && e.event === '完了').length,
     fallbackRequests: traces.filter((e) => e.source === LOG_SOURCE.background && e.event === '完了' && e.fallback).length,
-    cutGenerations: traces.filter((e) => e.source === LOG_SOURCE.model && e.event === '生成' && e.cut).length,
+    cutGenerations: helper ? nativeCutCount(traces) : traces.filter((e) => e.source === LOG_SOURCE.model && e.event === '生成' && e.cut).length,
     brokenMarks: pairs.filter((p) => MARK.test(p.translation)).length,
     untranslated: pairs.filter((p) => untranslated(p.source, p.translation)).length,
     empty: pairs.filter((p) => !p.translation).length,

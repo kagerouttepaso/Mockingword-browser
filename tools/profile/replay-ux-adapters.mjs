@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { launch, message, sleep } from '../lib/browser.mjs';
 import { fileSha256, prepareModelCache } from '../lib/model-cache.mjs';
 import { installModelInterception } from '../lib/model-cache-cdp.mjs';
+import { openReplayPage } from '../lib/replay-page.mjs';
 import { sendBrowserAltA } from '../lib/windows-shortcut.mjs';
 
 const sakuttoId = 'plamo-3-translate-0.8b-q4_k_m';
@@ -22,7 +23,7 @@ function instrument(extension, relative, replacements) {
   fs.writeFileSync(file, text);
 }
 
-export function prepareMockVariant(source, name, tempRoot) {
+export function prepareMockVariant(source, name, tempRoot, nativeKey) {
   const extension = path.join(tempRoot, name);
   fs.cpSync(source, extension, { recursive: true });
   instrument(extension, 'page/queue.js', [[/const chunk = nextChunk\([^\n]*\);/g, (selection) => `const selectedAt = performance.now();
@@ -38,7 +39,16 @@ export function prepareMockVariant(source, name, tempRoot) {
     acquiredAt: performance.timeOrigin + acquired,
     releasedAt: performance.timeOrigin + released,`],
   ]);
-  return { extension, name, version: JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8')).version };
+  const file = path.join(extension, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (nativeKey) {
+    // ヘルパーが許可済みのIDで計測用コピーを開く。配布版と利用中のプロファイルには触れない。
+    manifest.key = nativeKey;
+    manifest.permissions = [...new Set([...manifest.permissions, 'nativeMessaging'])];
+    manifest.optional_permissions = manifest.optional_permissions.filter((p) => p !== 'nativeMessaging');
+    fs.writeFileSync(file, JSON.stringify(manifest));
+  }
+  return { extension, name, version: manifest.version, helper: !!nativeKey };
 }
 
 export async function prepareUxModels({ mock, sakuttoFile, source }) {
@@ -78,6 +88,19 @@ export async function setupUx(browser, variant, models, parallel) {
   if (!variant.sakutto) {
     await browser.eval(browser.ext, 'chrome.storage.sync.set({model:"0.8B",debugLog:false})');
     await browser.eval(browser.ext, `chrome.storage.local.set({device:"gpu",parallel:${parallel}})`);
+    if (variant.helper) {
+      await browser.eval(browser.ext, 'chrome.storage.local.set({nativeHelper:true})');
+      const main = 'https://warmup.invalid/example';
+      const body = Buffer.from('<!doctype html><p>Prepare the translation model.</p>');
+      const page = await openReplayPage(browser, { main, parts: new Map([[main, { type: 'text/html', body }]]) });
+      try {
+        await message(browser, { type: 'page-action', tabId: page.tabId, action: 'trans' });
+        if (!await browser.waitFor(() => browser.eval(page.session, '!!document.querySelector(\'[data-plamo-orig="done"]\')'), 120000, 100)) {
+          throw new Error('ネイティブヘルパーのウォームアップが完了しません');
+        }
+      } finally { await page.close(); }
+      return model;
+    }
     const warm = await settleWithin(message(browser, { type: 'speed-test' }), 120000, 'Mockingword のウォームアップ');
     if (!warm?.ok) throw new Error('Mockingword のウォームアップに失敗: ' + JSON.stringify(warm));
   } else {
@@ -104,6 +127,12 @@ export async function setupUx(browser, variant, models, parallel) {
 
 export async function browserStatus(browser, variant, parallel) {
   const status = await message(browser, { type: variant.sakutto ? 'engine:status' : 'status' });
+  if (variant.helper) {
+    if (status?.nativeRuntime?.parallel !== parallel || status.nativeRuntime.model !== '0.8B' || status.loaded || status.loading) {
+      throw new Error('ネイティブの実行条件が一致しません');
+    }
+    return status.nativeRuntime;
+  }
   if (variant.sakutto ? status?.backend !== 'webgpu' || !status.plamoReady : status?.device !== 'gpu' || status.parallel !== parallel) {
     throw new Error(`指定の WebGPU 条件では動作していません: ${JSON.stringify(status)}`);
   }

@@ -3,6 +3,7 @@ import { sentenceEnds } from '../../extension/shared/sentences.js';
 import { generation, overlap } from './replay-timeline.mjs';
 
 const metricCoverage = {
+  readingWaitMs: 'paragraphs',
   initialParagraphReadMs: 'initialParagraphs', scrolledParagraphReadMs: 'scrolledParagraphs',
   initialParagraphDoneMs: 'initialParagraphs', scrolledParagraphDoneMs: 'scrolledParagraphs',
   initialViewportMs: 'initial', scrollFollowMs: 'scrolled', headingsAndLeadMs: 'headingsAndLead', shownMs: 'shown',
@@ -10,6 +11,10 @@ const metricCoverage = {
 };
 export const uxMetricKeys = Object.keys(metricCoverage);
 const japanese = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u;
+
+function readingWait(initial, scrolled) {
+  return Number.isFinite(initial) && Number.isFinite(scrolled) ? initial + scrolled : null;
+}
 
 function hasTranslatedSentence(source, display) {
   let start = 0;
@@ -58,9 +63,11 @@ export function analyzeUx({ startAt, observedAt, scroll, inventory, events }) {
     else coverage.push({ ms, translated });
   }
   if (coverage.at(-1).ms < elapsed(observedAt)) coverage.push({ ms: elapsed(observedAt), translated });
+  const initialParagraphReadMs = latest(initialParagraphs.map((row) => times.get(row).readable));
+  const scrolledParagraphReadMs = scroll ? latest(scrolledParagraphs.map((row) => times.get(row).readable), scroll.at) : null;
   return {
-    initialParagraphReadMs: latest(initialParagraphs.map((row) => times.get(row).readable)),
-    scrolledParagraphReadMs: scroll ? latest(scrolledParagraphs.map((row) => times.get(row).readable), scroll.at) : null,
+    initialParagraphReadMs, scrolledParagraphReadMs,
+    readingWaitMs: readingWait(initialParagraphReadMs, scrolledParagraphReadMs),
     initialParagraphDoneMs: finished(initialParagraphs),
     scrolledParagraphDoneMs: scroll ? finished(scrolledParagraphs, scroll.at) : null,
     initialViewportMs: finished(initial), scrollFollowMs: scroll ? finished(scrolled, scroll.at) : null,
@@ -136,10 +143,11 @@ export function summarizeUxRuns(results) {
     rounds: runs.length, nativeCompleted: runs.filter((run) => run.native).length,
     coverage: runs.map((run) => run.ux.counts.all),
     ms: Object.fromEntries(uxMetricKeys.map((key) => {
-      const values = runs.map((run) => run.ux[key]);
+      const values = runs.map(({ ux }) => key === 'readingWaitMs'
+        ? readingWait(ux.initialParagraphReadMs, ux.scrolledParagraphReadMs) : ux[key] ?? null);
       const misses = runs.flatMap((run, round) => values[round] === null ? [{ round: round + 1,
         coverage: run.ux.counts[metricCoverage[key]], all: run.ux.counts.all,
-        ...(['scrollFollowMs', 'scrolledParagraphReadMs', 'scrolledParagraphDoneMs'].includes(key) && !run.ux.scroll ? { notScrolled: true } : {}) }] : []);
+        ...(['readingWaitMs', 'scrollFollowMs', 'scrolledParagraphReadMs', 'scrolledParagraphDoneMs'].includes(key) && !run.ux.scroll ? { notScrolled: true } : {}) }] : []);
       return [key, { reached: runs.length - misses.length, ...range(values), misses }];
     })),
     unchanged: range(runs.map((run) => run.quality.unchanged.count)),

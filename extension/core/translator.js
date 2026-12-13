@@ -4,6 +4,8 @@
 import { cacheKey, lookup, remember } from './cache.js';
 import { complete } from './engine.js';
 import { chunk, splitLong, untranslated } from '../shared/text.js';
+import { logParts } from '../shared/log-text.js';
+import { previewLine } from '../shared/markup.js';
 
 /** 長い1段落はこの字数ごとに文の切れ目で分けて訳す。 */
 const LONG_TEXT = 1200;
@@ -19,7 +21,13 @@ async function collectTranslations(promises) {
 
 /** 原文の並びのうち、キャッシュにある訳を返す（無いものは null）。ページが訳し始める前に、キャッシュの分をまとめて置き換えるため。 */
 export async function lookupCached(texts, options) {
-  return (await lookup(texts.map((t) => cacheKey(t, options)))).map((v) => v ?? null);
+  return (await lookup(texts.map((t) => batchKey(t, options)))).map((v) => v ?? null);
+}
+
+function batchKey(text, options, parts = options.preserveLogFields && logParts(text)) {
+  const key = cacheKey(text, options);
+  // 以前の訳ではモデルが日時や値を書き換えている可能性がある。
+  return parts ? 'log-fields|' + key : key;
 }
 
 /**
@@ -31,6 +39,12 @@ export async function translateText(text, options, stats = null) {
   const key = cacheKey(text, options);
   const [hit] = await lookup([key]);
   if (hit !== undefined) return hit;
+  const joined = await generateText(text, options, stats);
+  remember(key, joined);
+  return joined;
+}
+
+async function generateText(text, options, stats) {
   const parts = splitLong(text, LONG_TEXT);
   const sep = parts.length > 1 ? ' ' : '';
   // onText：訳文の途中（片ごとの途中をつないだもの）を受け取る（テキスト翻訳の逐次表示）。
@@ -45,9 +59,37 @@ export async function translateText(text, options, stats = null) {
     }
     return r.text;
   }));
-  const joined = out.join(sep);
-  remember(key, joined);
-  return joined;
+  return out.join(sep);
+}
+
+/** ログが長くても同じ段落の後続メッセージで生成枠を埋めず、次に読む本文にも枠を残す。 */
+async function translateLog(parts, options, stats, row) {
+  const messages = new Map();
+  let output = '';
+  let shown = '';
+  const preview = (value) => {
+    if (!options.onPreview) return;
+    const text = previewLine(output + value).text;
+    if (text && text !== shown) {
+      shown = text;
+      options.onPreview([{ i: row, text, complete: false }]);
+    }
+  };
+  for (const part of parts) {
+    if (part.literal !== undefined) {
+      output += part.literal;
+      continue;
+    }
+    if (!messages.has(part.text)) {
+      const onPreview = (lines) => preview(lines[0]?.text ?? '');
+      const result = await generateText(part.text, { ...options, pageRows: [row], onPreview }, stats);
+      messages.set(part.text, result);
+      stats.requests++;
+    }
+    output += messages.get(part.text);
+    preview('');
+  }
+  return output;
 }
 
 /**
@@ -60,11 +102,23 @@ export async function translateBatch(texts, options) {
   // tokens：モデルが生成したトークン数（キャッシュから返した分は0）。loadMs：モデルの読み込みを待った時間の最長。
   // ページのバーが速さ（トークン/秒）を出すのに使う。
   const stats = { requests: 0, fallback: false, tokens: 0, loadMs: 0 };
-  const hits = await lookup(texts.map((t) => cacheKey(t, options)));
+  const plans = texts.map((text) => options.preserveLogFields && logParts(text));
+  const keys = texts.map((text, i) => batchKey(text, options, plans[i]));
+  const hits = await lookup(keys);
   const pending = [];
   texts.forEach((_, i) => (hits[i] !== undefined ? (results[i] = hits[i]) : pending.push(i)));
   if (pending.length === 0) return { results, stats };
+  const ordinary = pending.filter((i) => !plans[i]);
+  const work = pending.filter((i) => plans[i]).map(async (i) => {
+    results[i] = await translateLog(plans[i], options, stats, i);
+    remember(keys[i], results[i]);
+  });
+  if (ordinary.length) work.push(translateRows(texts, ordinary, options, results, stats));
+  await collectTranslations(work);
+  return { results, stats };
+}
 
+async function translateRows(texts, pending, options, results, stats) {
   // onLines(i, 訳文の途中)：行ごとの途中を受け取る（テキスト翻訳の逐次表示）。
   const one = async (i, preview) => {
     const onText = options.onLines ? (t) => options.onLines(i, t) : undefined;
@@ -75,7 +129,7 @@ export async function translateBatch(texts, options) {
   // 1行だけ、または長い段落を含むときは1行ずつ訳す。長い段落の片は translateText の中で同時に送る。
   if (pending.length === 1 || pending.some((i) => texts[i].length > LONG_TEXT)) {
     for (const i of pending) await one(i, true);
-    return { results, stats };
+    return;
   }
 
   const onPartial = options.onLines ? (t) => t.split('\n').slice(0, pending.length).forEach((l, k) => options.onLines(pending[k], l.trim())) : undefined;
@@ -100,7 +154,6 @@ export async function translateBatch(texts, options) {
   }
   if (redo.length && options.onPreview) options.onPreview(redo.map((i) => ({ i, text: '', complete: false })));
   await collectTranslations(redo.map((i) => one(i, !!options.onPreview)));
-  return { results, stats };
 }
 
 /**

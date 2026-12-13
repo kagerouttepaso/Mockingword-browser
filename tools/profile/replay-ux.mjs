@@ -109,13 +109,17 @@ async function measure(testCase, variant, models, parallel, timeoutMs) {
       const record = await browser.eval(page.session, snapshot, page.contextId);
       const ux = analyzeUx(record);
       const traces = variant.sakutto ? [] : (await message(browser, { type: 'logs-get' })).logs;
-      if (!variant.sakutto && (!traces.some((event) => event.event === '送信対象選択') || !traces.some((event) => event.acquiredAt))) {
+      const browserGenerated = traces.some((event) => event.acquiredAt);
+      if (variant.helper && browserGenerated) throw new Error('ネイティブの計測中にブラウザー内で翻訳しました');
+      if (!variant.sakutto && (!traces.some((event) => event.event === '送信対象選択') || (!variant.helper && !browserGenerated))) {
         throw new Error('Mockingword の送信・生成の診断ログを取得できません');
       }
       const nativePairs = variant.sakutto ? [] : await readMockingwordPairs(browser, page.session);
       const pairs = record.inventory.map((row) => ({ source: row.source, translation: row.rendered }));
       const finalStatus = await browserStatus(browser, variant, parallel);
-      if (finalStatus.parallel !== status.parallel) throw new Error('計測中に同時実行数が変わりました');
+      if (finalStatus.parallel !== status.parallel || (variant.helper && finalStatus.runtimeId !== status.runtimeId)) {
+        throw new Error('計測中に翻訳の実行条件が変わりました');
+      }
       model.assertHealthy();
       return { case: testCase.id, variant: variant.name, fixtureSha256: testCase.sha256,
         inventorySha256: signature(record), version, extensionVersion: variant.version, gpu, model: model.snapshot(), status, finalStatus, bounds: page.bounds,
@@ -123,7 +127,7 @@ async function measure(testCase, variant, models, parallel, timeoutMs) {
         run: { totalMs: ux.totalMs, pairs }, quality: { unchanged: unchangedUxItems(record.inventory),
           unmapped: record.inventory.filter((row) => row.completeAt !== null && !row.evidence.output).map(({ id, tag, source }) => ({ id, tag, source })),
           mockingword: variant.sakutto ? null : qualityStats(nativePairs, traces) },
-        dispatch: variant.sakutto ? null : dispatchDiagnostics(traces, record.startAt, record.observedAt, status.parallel) };
+        dispatch: variant.sakutto || variant.helper ? null : dispatchDiagnostics(traces, record.startAt, record.observedAt, status.parallel) };
     } finally { await page.close(); }
   } finally { await browser.close(); }
 }
@@ -133,13 +137,15 @@ export async function runUxReplay(args) {
     fixtures: { type: 'string' }, out: { type: 'string' }, pages: { type: 'string' }, variants: { type: 'string' },
     rounds: { type: 'string', default: '5' }, parallel: { type: 'string', default: '8' }, timeout: { type: 'string', default: '180' },
     sakutto: { type: 'string' }, 'sakutto-model': { type: 'string' }, inventory: { type: 'boolean' },
-    baseline: { type: 'string' },
+    baseline: { type: 'string' }, 'native-manifest': { type: 'string' },
     'max-only': { type: 'boolean' }, 'max-viewport': { type: 'string' },
     'extra-parallel': { type: 'string' }, 'extra-parallel-pages': { type: 'string' },
   } });
   if (!values.fixtures || !values.out) throw new Error('--fixtures と --out を指定してください（docs/13_ページ翻訳のUX計測.md）');
   const names = values.inventory ? [] : pickList(values.variants, values.baseline ? [...variantNames, 'baseline'] : variantNames, '条件');
   const includesSakutto = names.includes('sakutto');
+  const nativeKey = values['native-manifest'] && JSON.parse(fs.readFileSync(values['native-manifest'], 'utf8')).key;
+  if (values['native-manifest'] && (!nativeKey || includesSakutto)) throw new Error('ネイティブ比較には許可済みIDの公開鍵を含むmanifestとMockingwordの条件を指定してください');
   if (includesSakutto && (!values.sakutto || !values['sakutto-model'])) throw new Error('sakutto の条件では --sakutto と --sakutto-model が必要です');
   const rounds = positive(values.rounds, '回数');
   const parallel = positive(values.parallel, '同時実行数');
@@ -178,7 +184,7 @@ export async function runUxReplay(args) {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mockingword-ux-'));
   try {
     const baseVariants = names.map((name) => name === 'sakutto' ? prepareSakutto(values.sakutto)
-      : prepareMockVariant(name === 'baseline' ? path.resolve(values.baseline) : source, name, tempRoot));
+      : prepareMockVariant(name === 'baseline' ? path.resolve(values.baseline) : source, name, tempRoot, nativeKey));
     const models = await prepareUxModels({ mock: names.some((name) => name !== 'sakutto'), source,
       sakuttoFile: includesSakutto ? values['sakutto-model'] : null });
     const suite = {};

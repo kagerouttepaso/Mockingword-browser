@@ -61,7 +61,7 @@
     "value": "require-corp"
   },
   "action": {
-    "default_title": "Mockingword 1.5.0",
+    "default_title": "Mockingword 1.5.2",
     "default_popup": "ui/popup.html",
     "default_icon": {
       "16": "icons/icon16.png",

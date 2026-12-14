@@ -26,9 +26,16 @@ function sameLook(el, parent) {
   return LOOK.every((k, i) => a[i] === b[i] || (k === 'backgroundColor' && a[i] === 'rgba(0, 0, 0, 0)'));
 }
 
+/**
+ * 文字の無い要素が行を区切るか。<br> と、<br> を包む要素（LinkedIn の投稿は改行を <span><br></span> で書く）。
+ * 包む要素も <br> と同じく幅が0なので、大きさで判定すると「見えない要素」として段落から漏れ、訳文から改行が消え、
+ * 訳文表示で原文側の <br> が空行として残った（2026-12-14、作者の報告）。
+ */
+const breaksLine = (el) => el.tagName === 'BR' || !!el.querySelector('br');
+
 /** 文字の無い要素（アイコン・画像など）が見えているか。<br> は大きさが無くても行を区切る。 */
 function visibleVoid(el) {
-  if (el.tagName === 'BR') return true;
+  if (breaksLine(el)) return true;
   const r = el.getBoundingClientRect();
   return r.width > 0 && r.height > 0;
 }
@@ -41,7 +48,7 @@ function visibleVoid(el) {
  * - 'code'：インラインコード・translate="no" など訳さない要素と、この段落の文字を含むが訳す文字を含まない要素
  *   （中がコードだけのリンクなど）。元のまま中身ごと写す。要素と中のコードを別々のマーカーにすると、モデルが毎回両方を写し、
  *   出力が増えた（2026-11-16、MDN の Navigator のページで出力トークン +21%）。
- * - 'void'：文字の無い、見える要素（<br>・アイコン・画像）。元のまま写す。
+ * - 'void'：文字の無い、見える要素（<br>・<br> を包む要素・アイコン・画像）。元のまま写す。
  * - 'foreign'：入れ子のブロック・inline-block（ボタンなど。別の段落として訳す）、ほかの段落の文字を含む要素。触れない。
  * - 'none'：文字も見た目も無い要素。触れない。
  */
@@ -133,7 +140,7 @@ export function readParagraph(block, nodes) {
         }
       } else if (role === 'void') {
         if (phase === 1) {
-          tokens.push({ type: 'void', id: mark('v', child), br: child.tagName === 'BR' });
+          tokens.push({ type: 'void', id: mark('v', child), br: breaksLine(child) });
           hide.push(child);
         } else {
           owned = false;

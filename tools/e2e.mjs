@@ -77,7 +77,8 @@ Second paragraph with </span><code>@date</code><span> shortcut.
 
 </span><ul><li><span>First list item in mixed block</span></li></ul><span>
 • </span><strong><span>Task calendar:</span></strong><span> drag tasks between days.
-• </span><strong><span>Edit in place:</span></strong><span> change dates quickly.</span></div></body></html>`;
+• </span><strong><span>Edit in place:</span></strong><span> change dates quickly.</span></div>
+<div id="c5box" style="max-height:63px;overflow:hidden"><div id="c5"><span><span dir="ltr"><!---->Join us at the spring developer meetup in Osaka!<!----><span><br></span><span><br></span><!---->We are happy to announce that our team will host a hands-on session on March 3 at the city library.<!----><span><br></span><span><br></span><!---->Our lead engineer,<span style="white-space:pre"> </span><span><a href="https://example.com/p">Alex Kim</a></span><!---->, will give a talk titled:<!----><span><br></span><!---->"Building reliable offline apps"<!----><span><br></span><span><br></span><!---->🔹 Testing – unit tests and device checks.<!----><span><br></span><!---->🔹 Release – packaging and store review.</span></span></div></div></body></html>`;
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, {
@@ -248,8 +249,15 @@ try {
         const text = d.innerText;
         return { n: trs.length, beforeUl, inUl, afterUl, hasBlank: /\\n\\n/.test(text), bullets: (text.match(/•/g) ?? []).length, lines: text.split('\\n').filter((l) => l.trim()).length, text };
       })()`),
+      // LinkedIn の投稿の形：改行が <span><br></span>、本文が3行で切られ「さらに表示」で開く。
+      c5: await b.eval(cm.session, `(() => {
+        const box = document.getElementById('c5box'); const tr = box.querySelector('.plamo-tr');
+        const shownBr = [...box.querySelectorAll('br')].filter((x) => !x.closest('.plamo-tr') && x.getClientRects().length).length;
+        return { n: box.querySelectorAll('.plamo-tr').length, br: tr?.querySelectorAll('br').length, link: !!tr?.querySelector('a[href="https://example.com/p"]'), shownBr,
+          gapTop: Math.round((tr?.getBoundingClientRect().top ?? 0) - box.getBoundingClientRect().top), html: tr?.innerHTML };
+      })()`),
     };
-    return r.c1.n && r.c2.n && r.c3.n && r.c4.n >= 5 && r;
+    return r.c1.n && r.c2.n && r.c3.n && r.c4.n >= 5 && r.c5.n && r;
   }, 60000);
   t.check('<br> の並ぶ段落を1つのまま訳し、訳文に改行と太字が残る', cmTr?.c1.n === 1 && cmTr.c1.br === 5 && cmTr.c1.strong === 3 && cmTr.c2.br === 3 && cmTr.c2.strong === 1, `${cmTr?.c1.html} ／ ${cmTr?.c2.html}`);
   t.check('訳文表示で原文側の <br>・太字が残らない', cmTr && cmTr.c1.shown.length === 0 && cmTr.c2.shown.length === 0 && cmTr.c3.shown.length === 0 && cmTr.c1.gapTop < 8 && cmTr.c1.height <= cmBefore * 1.2,
@@ -258,6 +266,8 @@ try {
   t.check('white-space: break-spaces の空行・箇条書きと、間のリスト前後の位置が保たれる',
     cmTr?.c4.beforeUl === 2 && cmTr?.c4.inUl === 1 && cmTr?.c4.afterUl === 2 && cmTr?.c4.hasBlank && cmTr?.c4.bullets === 2 && cmTr?.c4.lines === 5,
     JSON.stringify(cmTr?.c4));
+  t.check('<br> を包む span の改行が訳文に写り、原文側の空行が残らず、行数を切った枠の先頭に訳文が出る',
+    cmTr?.c5.n === 1 && cmTr.c5.br === 8 && cmTr.c5.link && cmTr.c5.shownBr === 0 && cmTr.c5.gapTop < 8, JSON.stringify(cmTr?.c5));
   await message(b, { type: 'page-action', tabId: cmTab, action: 'both' });
   await sleep(300);
   const cmBoth = await b.eval(cm.session, `(() => { const p = document.getElementById('c1'); return { orig: [...p.querySelectorAll(':scope > br')].filter((x) => getComputedStyle(x).display !== 'none').length, tr: p.querySelectorAll('.plamo-tr br').length }; })()`);
